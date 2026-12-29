@@ -17,6 +17,7 @@ from shar.models import (
     VerificationResult,
     VerificationStatus,
 )
+from shar.security import sanitize_credentials
 
 
 class OutputVerifier:
@@ -60,9 +61,12 @@ class OutputVerifier:
 
         # 1. Execution failure check
         if not result.is_success:
+            safe_exc_msg = sanitize_credentials(
+                result.exception_message or "no error message"
+            )
             fail_reason = (
                 f"Task '{task.name}' failed execution ({result.failure_type.value}: "
-                f"{result.exception_message or 'no error message'}). "
+                f"{safe_exc_msg}). "
                 "Failed executions cannot be verified."
             )
             self._logger.info(
@@ -101,7 +105,8 @@ class OutputVerifier:
         try:
             verdict = task.verifier(result.output)
         except Exception as exc:
-            err_msg = f"Verifier '{verifier_name}' raised an exception: {exc}"
+            safe_exc = sanitize_credentials(str(exc))
+            err_msg = f"Verifier '{verifier_name}' raised an exception: {safe_exc}"
             self._logger.error(
                 err_msg,
                 extra={"task_name": task.name, "correlation_id": cid},
@@ -112,7 +117,7 @@ class OutputVerifier:
                 is_verified=False,
                 reason=err_msg,
                 verifier_name=verifier_name,
-                error=str(exc),
+                error=safe_exc,
                 correlation_id=cid,
             )
 

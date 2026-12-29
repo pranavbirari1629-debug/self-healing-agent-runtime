@@ -38,6 +38,43 @@ DEFAULT_SYSTEM_INSTRUCTION = (
     "If the goal cannot be completed or is impossible, state that the goal failed."
 )
 
+# Matches a response consisting of a single markdown code fence (```json ... ``` or ``` ... ```)
+_FENCED_JSON_RE = re.compile(
+    r"^```(?:json)?(?=\s|\{)(.*)\s*```$",
+    re.DOTALL | re.IGNORECASE,
+)
+
+# Line-level prefixes indicating a standalone or directive tool invocation line
+_TOOL_INVOCATION_LINE_PREFIX_RE = re.compile(
+    r"^(?:(?:[-*>]|\d+[.)])\s*)?(?:(?:tool\s*call|action|call|execute|run|invoke|tool)\s*:\s*)?$",
+    re.IGNORECASE,
+)
+
+# Prospective or imperative phrases immediately preceding a plain-text tool call
+_PROSPECTIVE_INVOCATION_RE = re.compile(
+    r"(?:^|\b(?:will|would|shall|let\s+me|let's|going\s+to|about\s+to|"
+    r"need\s+to|have\s+to|must|should|can|please|try(?:\s+to)?|attempting\s+to|"
+    r"am|are|is|'m|'re|'s)\b[^.;!\n]*?)"
+    r"\b(?:call|execute|run|invoke|use|calling|executing|running|invoking)\b"
+    r"(?:\s+now)?\s*$"
+    r"|\b(?:call|execute|run|invoke)\s+$"
+    r"|^(?:calling|executing|running|invoking)\s+$",
+    re.IGNORECASE,
+)
+
+# Negation markers that indicate a clause is NOT asking/attempting to invoke a tool
+_CLAUSE_NEGATION_RE = re.compile(
+    r"\b(?:not|never|don't|didn't|won't|cannot|can't|no\s+need\s+to|without)\b",
+    re.IGNORECASE,
+)
+
+# Reporting/explanatory continuation immediately following a call expression (retrospective prose)
+_REPORTING_AFTER_RE = re.compile(
+    r"^\s*\([^()\n]*\)\s*(?:returned|gave|yielded|produced|computed|"
+    r"evaluated|succeeded|failed|resulted|outputs?|was|is|equals?|=)",
+    re.IGNORECASE,
+)
+
 
 class LLMPlanner:
     """Bounded, provider-independent LLM planner conforming to AgentPlanner.
@@ -369,23 +406,36 @@ class LLMPlanner:
                     )
         return None
 
+    @staticmethod
+    def _parse_json_object(text: str) -> Optional[dict[str, Any]]:
+        """Parses a bare or markdown-fenced JSON object safely, returning None otherwise."""
+        candidate = text.strip()
+        fence_match = _FENCED_JSON_RE.match(candidate)
+        if fence_match is not None:
+            candidate = fence_match.group(1).strip()
+
+        if candidate.startswith("{") and candidate.endswith("}"):
+            try:
+                data = json.loads(candidate)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                return None
+        return None
+
     def _is_explicit_failure(self, text: str) -> bool:
         """Detects whether model text explicitly declares goal failure."""
         lower = text.lower()
         if lower.startswith("fail:") or lower.startswith("failed:") or lower.startswith("[fail]"):
             return True
-        if text.startswith("{") and text.endswith("}"):
-            try:
-                data = json.loads(text)
-                if isinstance(data, dict):
-                    if data.get("action") == "fail" or data.get("status") in (
-                        "fail",
-                        "failed",
-                        "failure",
-                    ):
-                        return True
-            except Exception:
-                pass
+        data = self._parse_json_object(text)
+        if data is not None:
+            if data.get("action") == "fail" or data.get("status") in (
+                "fail",
+                "failed",
+                "failure",
+            ):
+                return True
         return False
 
     def _looks_like_unparsed_tool_call(
@@ -393,21 +443,50 @@ class LLMPlanner:
         text: str,
         available_tools: Sequence[ToolSpec],
     ) -> bool:
-        """Detects if model emitted text that looks like a tool invocation without function call."""
+        """Detects if model emitted text that looks like a tool invocation without function call.
+
+        Distinguishes actual text-formatted invocation attempts (standalone call expressions,
+        directive prefixes like ``Action: tool(...)``, or prospective phrases like
+        ``I will execute tool(...)``) from ordinary retrospective or descriptive prose
+        (e.g., ``I called tool(...) and got 42.`` or ``The tool(...) call returned 42.``).
+        """
         for t in available_tools:
-            pattern = rf"\b{re.escape(t.name)}\s*\("
-            if re.search(pattern, text):
-                return True
+            pattern = rf"\b{re.escape(t.name)}(?=\(|\s+\([^()\n]*=)"
+            for match in re.finditer(pattern, text):
+                start = match.start()
+                after = text[match.end():]
+
+                # Reporting/explanatory continuation indicates retrospective summary prose
+                if _REPORTING_AFTER_RE.match(after):
+                    continue
+
+                # Check standalone/directive line form (e.g. `tool(...)`, `Action: tool(...)`, code block)
+                line_start = text.rfind("\n", 0, start) + 1
+                line_before = text[line_start:start].strip().lstrip("`").strip()
+                if _TOOL_INVOCATION_LINE_PREFIX_RE.match(line_before):
+                    return True
+
+                # Check same-clause prospective/imperative invocation phrases
+                clause_start = max(
+                    text.rfind(".", 0, start),
+                    text.rfind("!", 0, start),
+                    text.rfind("?", 0, start),
+                    text.rfind(";", 0, start),
+                    text.rfind("\n", 0, start),
+                ) + 1
+                clause_before = text[clause_start:start].lstrip()
+                if _CLAUSE_NEGATION_RE.search(clause_before):
+                    continue
+                if _PROSPECTIVE_INVOCATION_RE.search(clause_before):
+                    return True
+
         return False
 
     def _extract_finish_output(self, text: str) -> Any:
-        """Extracts structured output from JSON finish payload if present, else returns text."""
-        if text.startswith("{") and text.endswith("}"):
-            try:
-                data = json.loads(text)
-                if isinstance(data, dict) and "output" in data:
-                    return data["output"]
-                return data
-            except Exception:
-                pass
+        """Extracts structured output from bare or fenced JSON payload if present, else returns text."""
+        data = self._parse_json_object(text)
+        if data is not None:
+            if "output" in data:
+                return data["output"]
+            return data
         return text

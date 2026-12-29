@@ -28,6 +28,7 @@ from shar.models import (
     VerificationStatus,
 )
 from shar.orchestrator import RecoveryOrchestrator
+from shar.security import sanitize_credentials
 
 
 class _UnsetType:
@@ -654,8 +655,12 @@ class ToolOrchestratorBridge:
         else:
             status = ToolExecutionStatus.EXECUTION_FAILED
             exc_type = final_task_result.exception_type or "ExecutionError"
-            exc_msg = final_task_result.exception_message or "Execution failed"
-            err_msg = f"Tool '{tool_name}' failed with {exc_type}: {exc_msg}"
+            exc_msg = sanitize_credentials(
+                final_task_result.exception_message or "Execution failed"
+            )
+            err_msg = sanitize_credentials(
+                f"Tool '{tool_name}' failed with {exc_type}: {exc_msg}"
+            )
 
         return ToolExecutionResult(
             tool_name=tool_name,

@@ -55,6 +55,60 @@ def test_sanitize_credentials_redacts_api_key_assignment():
     assert "api_key=[REDACTED]" in sanitized
 
 
+def test_sanitize_credentials_redacts_json_quoted_keys():
+    payload = '{"api_key": "dummy_json_secret", "x-goog-api-key": "xyz9", "status": "ok"}'
+    sanitized = sanitize_credentials(payload)
+    assert "dummy_json_secret" not in sanitized
+    assert "xyz9" not in sanitized
+    assert '"api_key": "[REDACTED]"' in sanitized
+    assert '"x-goog-api-key": "[REDACTED]"' in sanitized
+    assert '"status": "ok"' in sanitized
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "sk-1234567890abcdef",
+        "sk-proj-abc123456789",
+        "sk-abcd",
+    ],
+)
+def test_sanitize_credentials_redacts_sk_tokens(token: str):
+    sanitized = sanitize_credentials(f"Auth failure using {token} on endpoint")
+    assert token not in sanitized
+    assert "[REDACTED]" in sanitized
+
+
+@pytest.mark.parametrize(
+    "text,secret",
+    [
+        ("api_key=abc", "abc"),
+        ("password=pw1", "pw1"),
+        ("secret: s1", "s1"),
+        ("token=t2", "t2"),
+        ("Authorization: Bearer xy9", "xy9"),
+        ("key=k3", "k3"),
+    ],
+)
+def test_sanitize_credentials_redacts_short_values(text: str, secret: str):
+    sanitized = sanitize_credentials(text)
+    assert secret not in sanitized
+    assert "[REDACTED]" in sanitized
+
+
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        "Missing required key: user_id",
+        "Token count: 42 tokens",
+        '{"api_key": null, "token": "", "status": "ok"}',
+        "Authorization: Bearer [REDACTED]",
+    ],
+)
+def test_sanitize_credentials_preserves_legitimate_diagnostics(diagnostic: str):
+    assert sanitize_credentials(diagnostic) == diagnostic
+
+
 # ---------------------------------------------------------------------------
 # 2. FunctionCall Tests
 # ---------------------------------------------------------------------------
@@ -386,7 +440,19 @@ def test_llm_authentication_error_sanitizes_message():
     )
     assert isinstance(err, LLMError)
     assert "AIzaSy" not in str(err)
+    assert "AIzaSy" not in err.raw_message
     assert "[REDACTED]" in str(err)
+    assert "[REDACTED]" in err.raw_message
+
+
+def test_llm_error_sanitizes_raw_message_for_all_secret_forms():
+    raw = 'Provider failed with {"api_key": "short1"}, sk-dummy-err-001, and password=pw1'
+    err = LLMError(raw, provider="gemini")
+    for forbidden in ("short1", "sk-dummy-err-001", "pw1"):
+        assert forbidden not in str(err)
+        assert forbidden not in err.message
+        assert forbidden not in err.raw_message
+    assert "[REDACTED]" in err.raw_message
 
 
 def test_llm_configuration_error():

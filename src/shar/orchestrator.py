@@ -31,6 +31,7 @@ from shar.models import (
 from shar.memory import RecoveryMemory, RecoveryMemoryEntry
 from shar.policy import RecoveryPolicy
 from shar.runner import TaskRunner
+from shar.security import sanitize_credentials
 from shar.verifier import OutputVerifier
 
 
@@ -79,6 +80,14 @@ class RecoveryOrchestrator:
             verifier: OutputVerifier instance. Created if omitted.
             memory: Optional RecoveryMemory instance for observing completed recovery workflows.
         """
+        if (
+            not isinstance(max_fallback_depth, int)
+            or isinstance(max_fallback_depth, bool)
+            or max_fallback_depth < 0
+        ):
+            raise ValueError(
+                f"max_fallback_depth must be a non-negative integer, got {max_fallback_depth!r}"
+            )
         self._owns_runner = runner is None
         self._runner = runner or TaskRunner()
         self._detector = detector or FailureDetector()
@@ -225,7 +234,7 @@ class RecoveryOrchestrator:
                 )
             except Exception as analysis_exc:
                 # Conservative error handling: diagnostic component failure must not cause blind retries
-                err_msg = (
+                err_msg = sanitize_credentials(
                     f"Unexpected exception during failure analysis for task '{current_task.name}': "
                     f"{analysis_exc}"
                 )
@@ -416,7 +425,7 @@ class RecoveryOrchestrator:
                 )
 
             else:  # RecoveryAction.ESCALATE
-                if "budget" in decision.reason.lower():
+                if decision.budget_exhausted:
                     status = RecoveryStatus.FAILED_BUDGET_EXCEEDED
                 else:
                     status = RecoveryStatus.ESCALATED
@@ -527,7 +536,7 @@ class RecoveryOrchestrator:
                 last_decision.action == RecoveryAction.RETRY
                 or (
                     last_decision.action == RecoveryAction.ESCALATE
-                    and "proposed backoff" in last_decision.reason.lower()
+                    and last_decision.backoff_exceeded_budget
                 )
             )
         )
@@ -658,15 +667,15 @@ class RecoveryOrchestrator:
         if result.failure_type == FailureType.TIMEOUT and not task.safe_to_retry_on_timeout:
             return RecoveryStatus.FAILED_TIMEOUT_UNSAFE
 
-        if not task.is_idempotent:
-            return RecoveryStatus.FAILED_NON_IDEMPOTENT
-
         category = getattr(classification, "category", None)
         if category == FailureCategory.PERMANENT:
             return RecoveryStatus.FAILED_PERMANENT
 
         if category == FailureCategory.UNKNOWN:
             return RecoveryStatus.FAILED_UNKNOWN
+
+        if not task.is_idempotent:
+            return RecoveryStatus.FAILED_NON_IDEMPOTENT
 
         retries_completed = task_attempt_number - 1
         if retries_completed >= task.max_retries:

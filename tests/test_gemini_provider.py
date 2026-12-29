@@ -730,3 +730,114 @@ def test_agent_integration_with_gemini_provider(dummy_key, sample_tool):
     assert fc_part["thoughtSignature"] == e2e_sig
     assert fc_part["functionCall"]["name"] == "add_numbers"
     assert fc_part["functionCall"]["args"] == {"a": 20, "b": 30}
+
+
+# ---------------------------------------------------------------------------
+# 10. Hardening Regression Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_model",
+    [
+        "bad/model",
+        "gemini?key=x",
+        "../admin",
+        "gemini#frag",
+        "model with space",
+    ],
+)
+def test_gemini_rejects_invalid_model_identifiers(dummy_key, bad_model):
+    with pytest.raises(ValueError, match="valid URL-safe identifier"):
+        GeminiProvider(model=bad_model, api_key=dummy_key)
+
+
+def test_gemini_combines_system_instruction_and_system_messages(dummy_key):
+    transport = MockTransport(
+        body=json.dumps(
+            {
+                "candidates": [
+                    {
+                        "content": {"parts": [{"text": "Done"}], "role": "model"},
+                        "finishReason": "STOP",
+                    }
+                ]
+            }
+        ).encode("utf-8")
+    )
+    provider = GeminiProvider(api_key=dummy_key, transport=transport)
+    messages = [
+        LLMMessage(role=LLMRole.SYSTEM, content="Message-level system rule."),
+        LLMMessage(role=LLMRole.USER, content="Hello"),
+    ]
+
+    provider.generate(messages=messages, system_instruction="Top-level system rule.")
+
+    req_body = json.loads(transport.recorded_requests[0].data.decode("utf-8"))
+    sys_text = req_body["system_instruction"]["parts"][0]["text"]
+    assert "Top-level system rule." in sys_text
+    assert "Message-level system rule." in sys_text
+
+
+def test_gemini_separates_thought_parts_from_content(dummy_key):
+    response_payload = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"text": "Step-by-step internal reasoning.", "thought": True},
+                        {"text": "Final answer is 42."},
+                    ],
+                    "role": "model",
+                },
+                "finishReason": "STOP",
+            }
+        ]
+    }
+    transport = MockTransport(body=json.dumps(response_payload).encode("utf-8"))
+    provider = GeminiProvider(api_key=dummy_key, transport=transport)
+
+    resp = provider.generate([LLMMessage(role=LLMRole.USER, content="Compute")])
+
+    assert resp.content == "Final answer is 42."
+    assert resp.thought == "Step-by-step internal reasoning."
+
+
+def test_gemini_tool_turn_resolves_call_id_to_function_name(dummy_key):
+    transport = MockTransport(
+        body=json.dumps(
+            {
+                "candidates": [
+                    {
+                        "content": {"parts": [{"text": "3"}], "role": "model"},
+                        "finishReason": "STOP",
+                    }
+                ]
+            }
+        ).encode("utf-8")
+    )
+    provider = GeminiProvider(api_key=dummy_key, transport=transport)
+    messages = [
+        LLMMessage(role=LLMRole.USER, content="Add 1 and 2"),
+        LLMMessage(
+            role=LLMRole.MODEL,
+            function_calls=(
+                FunctionCall(
+                    name="add_numbers",
+                    arguments={"a": 1, "b": 2},
+                    call_id="call-99",
+                ),
+            ),
+        ),
+        LLMMessage(
+            role=LLMRole.TOOL,
+            content='{"output": 3}',
+            tool_call_id="call-99",
+        ),
+    ]
+
+    provider.generate(messages=messages)
+
+    req_body = json.loads(transport.recorded_requests[0].data.decode("utf-8"))
+    tool_turn = req_body["contents"][-1]
+    assert tool_turn["parts"][0]["functionResponse"]["name"] == "add_numbers"

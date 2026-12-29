@@ -22,6 +22,7 @@ from typing import Any, Callable, Optional, Protocol, Sequence
 import uuid
 
 from shar.logger import setup_logger
+from shar.security import sanitize_credentials
 from shar.tools import ToolExecutionResult, ToolOrchestratorBridge, ToolSpec
 
 
@@ -294,7 +295,7 @@ class Agent:
         start_time = time.perf_counter()
 
         self._logger.info(
-            f"Starting agent execution for goal: {goal!r}",
+            f"Starting agent execution for goal: {sanitize_credentials(goal)!r}",
             extra={"correlation_id": cid, "goal": goal},
         )
 
@@ -313,7 +314,9 @@ class Agent:
                 action = self._planner.plan(goal, available_tools, tuple(steps))
             except Exception as exc:
                 elapsed_ms = (time.perf_counter() - start_time) * 1000.0
-                err_msg = f"Planner raised an exception: {type(exc).__name__}: {exc}"
+                err_msg = sanitize_credentials(
+                    f"Planner raised an exception: {type(exc).__name__}: {exc}"
+                )
                 self._logger.error(
                     err_msg,
                     extra={"correlation_id": cid, "step_number": step_number},
@@ -408,7 +411,9 @@ class Agent:
                 steps.append(step_record)
                 total_elapsed = (time.perf_counter() - start_time) * 1000.0
 
-                fail_msg = action.thought or "Planner indicated goal failure"
+                fail_msg = sanitize_credentials(
+                    action.thought or "Planner indicated goal failure"
+                )
                 self._logger.warning(
                     f"Agent planner failed goal: {fail_msg}",
                     extra={"correlation_id": cid, "total_steps": len(steps)},

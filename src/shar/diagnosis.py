@@ -32,6 +32,7 @@ from shar.models import (
     FailureType,
     TaskResult,
 )
+from shar.security import sanitize_credentials
 
 
 # ---------------------------------------------------------------------------
@@ -357,6 +358,7 @@ class DiagnosisEngine:
             )
 
         # Unknown exception type — provide best-effort diagnosis
+        safe_msg = sanitize_credentials(result.exception_message or "(no message)")
         return Diagnosis(
             failure_type=FailureType.EXCEPTION,
             category=classification.category,
@@ -364,7 +366,7 @@ class DiagnosisEngine:
             root_cause="unrecognized_exception",
             description=(
                 f"Task '{result.task_name}' raised {result.exception_type}: "
-                f"{result.exception_message or '(no message)'}. "
+                f"{safe_msg}. "
                 "This exception type is not in the known classification "
                 "registry. Defaulting to non-retryable."
             ),

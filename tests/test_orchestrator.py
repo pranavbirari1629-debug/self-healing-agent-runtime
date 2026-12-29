@@ -1728,3 +1728,70 @@ def test_budget_exhaustion_before_recovery_decision_records_no_memory(test_env):
     assert result.status == RecoveryStatus.FAILED_BUDGET_EXCEEDED
     assert result.total_attempts == 1
     assert len(memory) == 0
+
+
+# ---- 54. Stop status precedence matches RecoveryPolicy gates ----
+
+def test_non_idempotent_permanent_and_unknown_status_precedence(test_env):
+    """Non-idempotent tasks failing with permanent or unknown errors report their category status."""
+    orchestrator, _, _, _ = test_env
+
+    class CustomUnrecognizedError(Exception):
+        pass
+
+    perm_task = Task(
+        name="perm_non_idempotent",
+        callable=lambda: (_ for _ in ()).throw(ValueError("bad schema")),
+        is_idempotent=False,
+    )
+    perm_res = orchestrator.execute(perm_task)
+    assert perm_res.status == RecoveryStatus.FAILED_PERMANENT
+
+    unk_task = Task(
+        name="unk_non_idempotent",
+        callable=lambda: (_ for _ in ()).throw(CustomUnrecognizedError("mystery")),
+        is_idempotent=False,
+    )
+    unk_res = orchestrator.execute(unk_task)
+    assert unk_res.status == RecoveryStatus.FAILED_UNKNOWN
+
+
+# ---- 55. max_fallback_depth boundary validation ----
+
+def test_negative_or_bool_max_fallback_depth_rejected():
+    """RecoveryOrchestrator rejects negative or boolean max_fallback_depth values."""
+    with pytest.raises(ValueError, match="max_fallback_depth must be a non-negative integer"):
+        RecoveryOrchestrator(max_fallback_depth=-1)
+    with pytest.raises(ValueError, match="max_fallback_depth must be a non-negative integer"):
+        RecoveryOrchestrator(max_fallback_depth=True)  # type: ignore[arg-type]
+
+
+# ---- 56. Structured budget escalation flag decouples status from prose ----
+
+def test_escalate_with_prose_word_budget_not_misclassified(test_env):
+    """ESCALATE reason containing 'budget' without budget_exhausted=True stays ESCALATED."""
+    _, clock, sleeper, runner = test_env
+
+    class CustomPolicy(RecoveryPolicy):
+        def evaluate(self, *args, **kwargs) -> RecoveryDecision:
+            return RecoveryDecision(
+                action=RecoveryAction.ESCALATE,
+                reason="Escalating to budget owner for manual review",
+                delay_seconds=0.0,
+                is_safe_to_retry=False,
+                budget_exhausted=False,
+            )
+
+    orchestrator = RecoveryOrchestrator(
+        runner=runner,
+        policy=CustomPolicy(),
+        sleep_fn=sleeper.sleep,
+        time_fn=clock.time,
+    )
+    task = Task(
+        name="manual_escalation_task",
+        callable=lambda: (_ for _ in ()).throw(ConnectionError("upstream error")),
+        is_idempotent=True,
+    )
+    result = orchestrator.execute(task)
+    assert result.status == RecoveryStatus.ESCALATED

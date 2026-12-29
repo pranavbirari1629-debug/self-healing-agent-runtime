@@ -176,6 +176,7 @@ class RecoveryPolicy:
                     reason=escalate_reason,
                     delay_seconds=0.0,
                     is_safe_to_retry=False,
+                    budget_exhausted=True,
                 )
 
             if delay >= remaining_budget:
@@ -192,6 +193,8 @@ class RecoveryPolicy:
                     reason=escalate_reason,
                     delay_seconds=0.0,
                     is_safe_to_retry=False,
+                    budget_exhausted=True,
+                    backoff_exceeded_budget=True,
                 )
 
         # 8. All retry gates passed: Authorize RETRY

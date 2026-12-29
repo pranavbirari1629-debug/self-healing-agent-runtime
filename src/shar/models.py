@@ -276,6 +276,8 @@ class RecoveryDecision:
     delay_seconds: float = 0.0
     is_safe_to_retry: bool = False
     suggested_task: Optional[Task] = None
+    budget_exhausted: bool = False
+    backoff_exceeded_budget: bool = False
 
     def __post_init__(self) -> None:
         if self.delay_seconds < 0:

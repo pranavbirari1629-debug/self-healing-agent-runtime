@@ -22,6 +22,7 @@ from typing import Any, Optional
 
 from shar.logger import setup_logger
 from shar.models import FailureType, Task, TaskOutcome, TaskResult
+from shar.security import sanitize_credentials
 
 
 class TaskRunner:
@@ -122,9 +123,10 @@ class TaskRunner:
 
         except Exception as exc:
             elapsed_ms = (time.perf_counter() - start_time) * 1000.0
-            tb_str = traceback.format_exc()
+            exc_msg = sanitize_credentials(str(exc))
+            tb_str = sanitize_credentials(traceback.format_exc())
             self._logger.error(
-                f"Task '{task.name}' raised an exception: {exc}",
+                f"Task '{task.name}' raised an exception: {exc_msg}",
                 extra={
                     "correlation_id": cid,
                     "task_name": task.name,
@@ -139,7 +141,7 @@ class TaskRunner:
                 output=None,
                 failure_type=FailureType.EXCEPTION,
                 exception_type=type(exc).__name__,
-                exception_message=str(exc),
+                exception_message=exc_msg,
                 traceback_str=tb_str,
                 execution_time_ms=elapsed_ms,
                 correlation_id=cid,
@@ -151,8 +153,10 @@ class TaskRunner:
             try:
                 is_valid = bool(task.validator(raw_output))
             except Exception as val_exc:
-                val_tb = traceback.format_exc()
-                val_msg = f"Task validator raised an exception: {val_exc}"
+                val_tb = sanitize_credentials(traceback.format_exc())
+                val_msg = sanitize_credentials(
+                    f"Task validator raised an exception: {val_exc}"
+                )
                 self._logger.error(
                     val_msg,
                     extra={
@@ -176,7 +180,7 @@ class TaskRunner:
                 )
 
             if not is_valid:
-                val_fail_msg = (
+                val_fail_msg = sanitize_credentials(
                     f"Output validation failed for task '{task.name}'. "
                     f"Returned value was: {raw_output!r}"
                 )

@@ -314,6 +314,57 @@ def test_planner_valid_json_completion():
     assert action.output == {"status": "ok", "count": 10}
 
 
+@pytest.mark.parametrize(
+    "fenced_payload,expected_output",
+    [
+        (
+            '```json\n{"output": {"status": "ok", "count": 10}}\n```',
+            {"status": "ok", "count": 10},
+        ),
+        (
+            '```\n{"status": "completed", "value": 42}\n```',
+            {"status": "completed", "value": 42},
+        ),
+        (
+            '```JSON\r\n{"output": "final answer"}\r\n```',
+            "final answer",
+        ),
+        (
+            '```json {"output": [1, 2, 3]} ```',
+            [1, 2, 3],
+        ),
+    ],
+)
+def test_planner_valid_fenced_json_completion(fenced_payload: str, expected_output: Any):
+    provider = MockLLMProvider([LLMResponse(content=fenced_payload)])
+    planner = LLMPlanner(provider=provider)
+
+    action = planner.plan(goal="Return fenced JSON", available_tools=(), history=())
+
+    assert action.action_type == AgentActionType.FINISH
+    assert action.output == expected_output
+
+
+@pytest.mark.parametrize(
+    "malformed_payload",
+    [
+        '```json\n{"output": invalid_syntax}\n```',
+        '```json\n{"output": 123}',  # Unclosed markdown fence
+        '```python\n{"output": "not_json_fence"}\n```',  # Non-JSON language fence
+        '```json\n[1, 2, 3]\n```',  # Fenced array instead of JSON object
+        'Here is the summary:\n```json\n{"output": 42}\n```',  # Mixed prose + fence
+    ],
+)
+def test_planner_malformed_or_non_json_fence_falls_back_to_raw_text(malformed_payload: str):
+    provider = MockLLMProvider([LLMResponse(content=malformed_payload)])
+    planner = LLMPlanner(provider=provider)
+
+    action = planner.plan(goal="Fallback raw text", available_tools=(), history=())
+
+    assert action.action_type == AgentActionType.FINISH
+    assert action.output == malformed_payload.strip()
+
+
 # ---------------------------------------------------------------------------
 # 4. Explicit Model Failure (FAIL)
 # ---------------------------------------------------------------------------
@@ -340,6 +391,18 @@ def test_planner_explicit_fail_json():
     action = planner.plan(goal="Heavy task", available_tools=(), history=())
 
     assert action.action_type == AgentActionType.FAIL
+
+
+def test_planner_explicit_fail_fenced_json():
+    provider = MockLLMProvider(
+        [LLMResponse(content='```json\n{"action": "fail", "reason": "Quota exceeded"}\n```')]
+    )
+    planner = LLMPlanner(provider=provider)
+
+    action = planner.plan(goal="Fenced fail task", available_tools=(), history=())
+
+    assert action.action_type == AgentActionType.FAIL
+    assert "Quota exceeded" in action.thought
 
 
 def test_planner_safety_block_maps_to_fail():
@@ -509,6 +572,58 @@ def test_planner_rejects_unparsed_tool_call_text(sample_tools: list[ToolSpec]):
 
     assert action.action_type == AgentActionType.FAIL
     assert "model text appears to invoke tool" in action.thought
+
+
+@pytest.mark.parametrize(
+    "malformed_call_text",
+    [
+        "multiply(a=5, b=6)",
+        "`greet(name='Alice')`",
+        "```python\nmultiply(a=5, b=6)\n```",
+        "Action: multiply(a=5, b=6)",
+        "Tool call: greet(name='Alice')",
+        "Let me call greet(name='Alice').",
+        "Calling multiply(a=5, b=6)...",
+        "Please execute multiply(a=5, b=6).",
+        "multiply(a=5, b=",
+        "Action: greet(name=",
+    ],
+)
+def test_planner_rejects_genuinely_malformed_tool_call_responses(
+    sample_tools: list[ToolSpec], malformed_call_text: str
+):
+    provider = MockLLMProvider([LLMResponse(content=malformed_call_text)])
+    planner = LLMPlanner(provider=provider)
+
+    action = planner.plan(goal="Invoke tool", available_tools=sample_tools, history=())
+
+    assert action.action_type == AgentActionType.FAIL
+    assert "model text appears to invoke tool" in action.thought
+
+
+@pytest.mark.parametrize(
+    "prose_response",
+    [
+        "I called multiply(4, 5) and the final answer is 20.",
+        "I used multiply(4, 5) to calculate 20.",
+        "The greet(name='Alice') tool returned Hello, Friend Alice!.",
+        "Calling multiply(4, 5) returned 20.",
+        "After calling multiply(4, 5), the result is 20.",
+        "Using the multiply (integer multiplication) tool, the answer is 20.",
+        "No need to call greet(); the answer is Hello!",
+        "Result: multiply(4, 5) = 20",
+    ],
+)
+def test_planner_allows_ordinary_prose_mentioning_tool_calls(
+    sample_tools: list[ToolSpec], prose_response: str
+):
+    provider = MockLLMProvider([LLMResponse(content=prose_response)])
+    planner = LLMPlanner(provider=provider)
+
+    action = planner.plan(goal="Explain result", available_tools=sample_tools, history=())
+
+    assert action.action_type == AgentActionType.FINISH
+    assert action.output == prose_response
 
 
 # ---------------------------------------------------------------------------

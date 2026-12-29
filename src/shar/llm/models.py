@@ -14,103 +14,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-import re
-from typing import Any, Optional, Sequence
+from typing import Any, Optional
 
-
-# ---------------------------------------------------------------------------
-# Credential Redaction & Sanitization
-# ---------------------------------------------------------------------------
-
-_CREDENTIAL_PATTERNS = (
-    # Google API Key format: AIza followed by 35 alphanumeric or -_ characters
-    re.compile(r"AIza[0-9A-Za-z\-_]{35}"),
-    # Generic key/secret assignment with key-value syntax: e.g. api_key=xyz, key=xyz, password: xyz
-    re.compile(
-        r"(?i)\b(api_?key|key|token|secret|password|authorization)\b\s*[:=]\s*['\"]?([A-Za-z0-9_\-\.]{8,})['\"]?"
-    ),
-    # Bearer authentication header: e.g. Bearer xyz
-    re.compile(
-        r"(?i)\b(bearer)\s+['\"]?([A-Za-z0-9_\-\.]{8,})['\"]?"
-    ),
+from shar.security import (
+    _SENSITIVE_METADATA_KEYS,
+    clean_metadata as _clean_metadata,
+    deep_copy_dict as _deep_copy_dict,
+    sanitize_credentials,
 )
-
-_SENSITIVE_METADATA_KEYS = frozenset(
-    {
-        "api_key",
-        "apikey",
-        "authorization",
-        "token",
-        "secret",
-        "password",
-        "credentials",
-    }
-)
-
-
-def sanitize_credentials(text: Any) -> str:
-    """Redacts potential API keys, auth tokens, and secrets from text.
-
-    Preserves descriptive variable names (e.g. 'GEMINI_API_KEY is not set') while
-    redacting assigned values, Bearer tokens, and known key patterns.
-    """
-    if not isinstance(text, str):
-        return str(text)
-
-    sanitized = text
-    for pattern in _CREDENTIAL_PATTERNS:
-
-        def _replace_match(m: re.Match[str]) -> str:
-            if m.lastindex and m.lastindex >= 2:
-                prefix = m.group(1)
-                if prefix.lower() == "bearer":
-                    return f"{prefix} [REDACTED]"
-                return f"{prefix}=[REDACTED]"
-            return "[REDACTED]"
-
-        sanitized = pattern.sub(_replace_match, sanitized)
-    return sanitized
-
-
-# ---------------------------------------------------------------------------
-# Deep Defensive Copying Helpers
-# ---------------------------------------------------------------------------
-
-
-def _deep_copy_dict(d: dict[str, Any]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for k, v in d.items():
-        if not isinstance(k, str):
-            raise TypeError(f"Dictionary keys must be strings, got {type(k).__name__}")
-        result[k] = _deep_copy_value(v)
-    return result
-
-
-def _deep_copy_list(lst: Sequence[Any]) -> list[Any]:
-    return [_deep_copy_value(v) for v in lst]
-
-
-def _deep_copy_value(val: Any) -> Any:
-    if isinstance(val, dict):
-        return _deep_copy_dict(val)
-    if isinstance(val, list):
-        return _deep_copy_list(val)
-    if isinstance(val, tuple):
-        return tuple(_deep_copy_list(val))
-    if isinstance(val, set):
-        return set(val)
-    if isinstance(val, frozenset):
-        return frozenset(val)
-    return val
-
-
-def _clean_metadata(meta: dict[str, Any]) -> dict[str, Any]:
-    cleaned = _deep_copy_dict(meta)
-    for key in list(cleaned.keys()):
-        normalized = key.lower().replace("-", "_")
-        if normalized in _SENSITIVE_METADATA_KEYS:
-            cleaned[key] = "[REDACTED]"
-    return cleaned
 
 
 # ---------------------------------------------------------------------------
@@ -343,8 +254,9 @@ class LLMError(Exception):
     """
 
     def __init__(self, message: str, provider: Optional[str] = None) -> None:
-        self.raw_message = str(message)
-        self.message = sanitize_credentials(self.raw_message)
+        sanitized_message = sanitize_credentials(str(message))
+        self.message = sanitized_message
+        self.raw_message = sanitized_message
         self.provider = provider
         super().__init__(self.message)
 

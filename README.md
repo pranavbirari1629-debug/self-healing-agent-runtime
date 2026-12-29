@@ -126,7 +126,7 @@ self-healing-agent-runtime/
 │           ├── models.py         # Normalized LLM data models & exception hierarchy
 │           ├── planner.py        # Generic LLMPlanner implementing AgentPlanner
 │           └── provider.py       # LLMProvider protocol specification
-├── tests/                        # Comprehensive test suite (403 offline tests)
+├── tests/                        # Comprehensive test suite (462 offline tests)
 │   ├── test_agent.py             # Agent deliberation and ScriptedPlanner tests
 │   ├── test_benchmark_metrics.py # Benchmark metrics validation
 │   ├── test_detector.py          # Failure classification tests
@@ -180,7 +180,7 @@ pip install pytest>=8.0
 All unit, scenario, and integration tests run **100% offline** without network requests, API keys, or external service dependencies. Mock transports and synthetic providers are used to test error handling, timeouts, safety filters, and response serialization deterministically.
 
 ### 1. Run the Pytest Suite
-Execute all 403 offline tests (latest verified result: **403 passed**):
+Execute all 462 offline tests (latest verified result: **462 passed**):
 
 ```powershell
 # Run complete test suite quietly

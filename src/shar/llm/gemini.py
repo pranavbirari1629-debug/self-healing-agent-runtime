@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import socket
 from typing import Any, Callable, Optional, Sequence
 import urllib.error
@@ -42,6 +43,9 @@ from shar.tools import ToolSpec
 # Default base endpoint and model for Google Gemini Generative Language API
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+
+# Strict URL-safe pattern for Gemini model identifiers interpolated into endpoint paths
+_VALID_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 
 # Type mappings from Python standard types to Gemini OpenAPI types
 _TYPE_MAPPINGS: dict[type, str] = {
@@ -108,6 +112,9 @@ def _convert_messages(
     """Converts normalized LLMMessage turns into Gemini contents and extracts system instruction."""
     system_parts: list[str] = []
     contents: list[dict[str, Any]] = []
+    # Maps opaque FunctionCall.call_id -> function name so LLMRole.TOOL turns using
+    # provider call IDs resolve cleanly to Gemini's required functionResponse.name.
+    call_id_to_name: dict[str, str] = {}
 
     for msg in messages:
         if msg.role == LLMRole.SYSTEM:
@@ -125,6 +132,8 @@ def _convert_messages(
             if msg.content:
                 parts.append({"text": msg.content})
             for fc in msg.function_calls:
+                if fc.call_id:
+                    call_id_to_name[fc.call_id] = fc.name
                 fc_part: dict[str, Any] = {
                     "functionCall": {
                         "name": fc.name,
@@ -138,13 +147,18 @@ def _convert_messages(
                 contents.append({"role": "model", "parts": parts})
         elif msg.role == LLMRole.TOOL:
             response_payload = _parse_tool_content(msg.content)
+            fn_name = (
+                call_id_to_name.get(msg.tool_call_id, msg.tool_call_id)
+                if msg.tool_call_id
+                else "tool"
+            )
             contents.append(
                 {
                     "role": "user",
                     "parts": [
                         {
                             "functionResponse": {
-                                "name": msg.tool_call_id or "tool",
+                                "name": fn_name,
                                 "response": response_payload,
                             }
                         }
@@ -238,12 +252,17 @@ class GeminiProvider:
     ) -> None:
         if not isinstance(model, str) or not model.strip():
             raise ValueError("model must be a non-empty string")
+        normalized_model = model.strip()
+        if ".." in normalized_model or not _VALID_MODEL_NAME_RE.match(normalized_model):
+            raise ValueError(
+                f"model must be a valid URL-safe identifier, got {model!r}"
+            )
         if default_timeout_seconds <= 0:
             raise ValueError("default_timeout_seconds must be positive")
         if max_response_bytes < 1024:
             raise ValueError("max_response_bytes must be at least 1024 bytes")
 
-        self._model = model.strip()
+        self._model = normalized_model
         self._api_base_url = (
             api_base_url.rstrip("/")
             if api_base_url
@@ -295,7 +314,8 @@ class GeminiProvider:
 
         # 2. Build request body
         extracted_sys, contents = _convert_messages(messages)
-        final_sys = system_instruction or extracted_sys
+        sys_segments = [s for s in (system_instruction, extracted_sys) if s and s.strip()]
+        final_sys = "\n\n".join(sys_segments) if sys_segments else None
 
         request_body: dict[str, Any] = {"contents": contents}
 
@@ -482,6 +502,7 @@ class GeminiProvider:
             )
 
         texts: list[str] = []
+        thoughts: list[str] = []
         function_calls: list[FunctionCall] = []
 
         for idx, part in enumerate(parts):
@@ -493,7 +514,10 @@ class GeminiProvider:
             if "text" in part:
                 t = part["text"]
                 if isinstance(t, str):
-                    texts.append(t)
+                    if part.get("thought") is True:
+                        thoughts.append(t)
+                    else:
+                        texts.append(t)
             if "functionCall" in part:
                 fc_dict = part["functionCall"]
                 if not isinstance(fc_dict, dict):
@@ -534,6 +558,7 @@ class GeminiProvider:
             finish_reason = LLMFinishReason.UNKNOWN
 
         content_str = "\n".join(texts) if texts else None
+        thought_str = "\n".join(thoughts) if thoughts else None
 
         # Parse usage metadata
         usage: Optional[LLMUsage] = None
@@ -563,6 +588,7 @@ class GeminiProvider:
             content=content_str,
             function_calls=tuple(function_calls),
             finish_reason=finish_reason,
+            thought=thought_str,
             usage=usage,
             raw_metadata=data,
         )
