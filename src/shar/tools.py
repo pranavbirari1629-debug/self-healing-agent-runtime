@@ -360,6 +360,24 @@ class ToolOrchestratorBridge:
         self._orchestrator = orchestrator or RecoveryOrchestrator()
         self._logger = logger or setup_logger("shar.tools.bridge")
 
+    def list_tools(
+        self, caller_permissions: Optional[frozenset[str] | set[str]] = None
+    ) -> list[ToolSpec]:
+        """Lists tools visible to the given permissions.
+
+        Delegates to the underlying ToolRegistry. When caller_permissions
+        is provided, only tools whose required_permissions are a subset
+        of the caller's permissions are returned.
+
+        Args:
+            caller_permissions: Permission set to filter by.
+                None returns all registered tools.
+
+        Returns:
+            List of ToolSpec instances sorted alphabetically by name.
+        """
+        return self._registry.list_tools(caller_permissions=caller_permissions)
+
     def execute_tool(
         self,
         tool_name: str,

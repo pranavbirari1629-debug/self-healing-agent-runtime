@@ -691,6 +691,98 @@ def test_bridge_correlation_id_propagation():
     assert res2.recovery_result.correlation_id == res2.correlation_id
 
 
+def test_bridge_list_tools_returns_all_when_no_permissions():
+    """Bridge.list_tools(None) delegates to registry and returns all tools."""
+    registry = ToolRegistry()
+    tool_a = ToolSpec(
+        name="alpha",
+        description="A",
+        callable=lambda **kw: "a",
+        parameters=[],
+        required_permissions=frozenset({"perm_a"}),
+    )
+    tool_b = ToolSpec(
+        name="beta",
+        description="B",
+        callable=lambda **kw: "b",
+        parameters=[],
+        required_permissions=frozenset({"perm_b"}),
+    )
+    registry.register(tool_a)
+    registry.register(tool_b)
+    bridge = ToolOrchestratorBridge(registry)
+
+    result = bridge.list_tools()
+    names = [t.name for t in result]
+    assert names == ["alpha", "beta"], f"Expected all tools alphabetically, got {names}"
+
+
+def test_bridge_list_tools_filters_by_permissions():
+    """Bridge.list_tools(caller_permissions=...) returns only permitted tools."""
+    registry = ToolRegistry()
+    tool_a = ToolSpec(
+        name="alpha",
+        description="A",
+        callable=lambda **kw: "a",
+        parameters=[],
+        required_permissions=frozenset({"perm_a"}),
+    )
+    tool_b = ToolSpec(
+        name="beta",
+        description="B",
+        callable=lambda **kw: "b",
+        parameters=[],
+        required_permissions=frozenset({"perm_b"}),
+    )
+    tool_c = ToolSpec(
+        name="gamma",
+        description="C",
+        callable=lambda **kw: "c",
+        parameters=[],
+        required_permissions=frozenset({"perm_a", "perm_b"}),
+    )
+    registry.register(tool_a)
+    registry.register(tool_b)
+    registry.register(tool_c)
+    bridge = ToolOrchestratorBridge(registry)
+
+    # Only perm_a: should see alpha only (gamma needs both)
+    result = bridge.list_tools(caller_permissions=frozenset({"perm_a"}))
+    names = [t.name for t in result]
+    assert names == ["alpha"], f"Expected ['alpha'], got {names}"
+
+    # Both permissions: should see all three
+    result = bridge.list_tools(caller_permissions=frozenset({"perm_a", "perm_b"}))
+    names = [t.name for t in result]
+    assert names == ["alpha", "beta", "gamma"], f"Expected all three, got {names}"
+
+
+def test_bridge_list_tools_empty_permissions_returns_only_unrestricted():
+    """Bridge.list_tools with empty permissions returns only tools with no required permissions."""
+    registry = ToolRegistry()
+    tool_open = ToolSpec(
+        name="open_tool",
+        description="No perms needed",
+        callable=lambda **kw: "open",
+        parameters=[],
+        required_permissions=frozenset(),
+    )
+    tool_locked = ToolSpec(
+        name="locked_tool",
+        description="Needs perms",
+        callable=lambda **kw: "locked",
+        parameters=[],
+        required_permissions=frozenset({"admin"}),
+    )
+    registry.register(tool_open)
+    registry.register(tool_locked)
+    bridge = ToolOrchestratorBridge(registry)
+
+    result = bridge.list_tools(caller_permissions=frozenset())
+    names = [t.name for t in result]
+    assert names == ["open_tool"], f"Expected ['open_tool'], got {names}"
+
+
 def test_public_api_exports():
     import shar
 

@@ -790,6 +790,23 @@ def test_agent_action_validation():
     orig_dict["a"] = 999
     assert action.arguments["a"] == 1  # Action arguments unchanged!
 
+    # Optional call_id and thought_signature
+    sig_action = AgentAction(
+        action_type=AgentActionType.TOOL_CALL,
+        tool_name="tool",
+        call_id="call-123",
+        thought_signature="sig-xyz",
+    )
+    assert sig_action.call_id == "call-123"
+    assert sig_action.thought_signature == "sig-xyz"
+    assert "sig-xyz" not in repr(sig_action)
+
+    with pytest.raises(TypeError, match="call_id must be None or a string"):
+        AgentAction(action_type=AgentActionType.TOOL_CALL, tool_name="tool", call_id=123)  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match="thought_signature must be None or a string"):
+        AgentAction(action_type=AgentActionType.TOOL_CALL, tool_name="tool", thought_signature=123)  # type: ignore[arg-type]
+
 
 def test_agent_result_invariants():
     # Unsuccessful cannot be verified

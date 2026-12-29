@@ -58,6 +58,8 @@ class AgentAction:
     arguments: dict[str, Any] = field(default_factory=dict)
     output: Any = None
     thought: str = ""
+    call_id: Optional[str] = None
+    thought_signature: Optional[str] = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.action_type, AgentActionType):
@@ -67,6 +69,12 @@ class AgentAction:
 
         if not isinstance(self.thought, str):
             raise TypeError("thought must be a string")
+
+        if self.call_id is not None and not isinstance(self.call_id, str):
+            raise TypeError("call_id must be None or a string")
+
+        if self.thought_signature is not None and not isinstance(self.thought_signature, str):
+            raise TypeError("thought_signature must be None or a string")
 
         if self.action_type == AgentActionType.TOOL_CALL:
             if not isinstance(self.tool_name, str) or not self.tool_name.strip():
@@ -298,7 +306,7 @@ class Agent:
             step_start = time.perf_counter()
 
             # 1. Query tools visible to caller permissions (never expose forbidden tools to planner)
-            available_tools = self._bridge._registry.list_tools(caller_permissions=perms)
+            available_tools = self._bridge.list_tools(caller_permissions=perms)
 
             # 2. Consult planner under strict exception containment
             try:
