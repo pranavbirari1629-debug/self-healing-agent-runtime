@@ -1,98 +1,85 @@
 # Self-Healing Agent Runtime (SHAR)
 
-A lightweight, deterministic Python runtime providing resilient task execution, automated failure classification, self-healing recovery orchestration, post-execution output verification, permission-controlled tool execution, bounded agent coordination, and provider-independent LLM planning.
+A deterministic Python runtime for resilient task execution, automated failure classification, bounded self-healing recovery orchestration, semantic output verification, permission-controlled tool calling, agent coordination, and provider-independent LLM planning—paired with an optional local observability dashboard.
 
-SHAR is built with **zero third-party runtime dependencies**, relying strictly on the Python Standard Library (including standard `urllib.request` for LLM HTTP communication) to ensure deterministic execution, inspectable safety boundaries, and high testability.
+The core runtime (`src/shar`) is built with **zero third-party runtime dependencies**, using only the Python Standard Library (`>= 3.11`) so execution boundaries, recovery safety gates, and HTTP provider adapters remain inspectable and reproducible.
 
 ---
 
 ## Problem Statement & Motivation
 
-Many modern AI agent platforms couple LLM deliberation directly to unconstrained tool execution, lack semantic post-execution verification, suffer from uncontained recovery loops, or depend on heavy third-party framework abstraction layers.
+Agent frameworks frequently couple LLM deliberation directly to unconstrained tool execution, conflate raw execution completion with semantic output correctness, retry unsafe non-idempotent operations, or hide control flow behind heavy third-party abstractions.
 
-SHAR addresses these challenges through a modular, defense-in-depth architecture:
-1. **Safety & Permission Isolation**: Tools are governed by strict caller-permission sets evaluated both prior to prompt synthesis and immediately before execution at the bridge boundary.
-2. **Deterministic Self-Healing**: Failures are classified into transient, permanent, or unknown categories. Retries, backoff schedules, and fallbacks are evaluated against explicit idempotency, timeout-safety, and cumulative budget gates.
-3. **Decoupled Output Verification**: Raw task completion is decoupled from semantic output correctness.
-4. **Provider-Agnostic LLM Deliberation**: An autonomous `LLMPlanner` operates against a generic `LLMProvider` protocol, containing model deliberation within strict step limits, tool-call caps, and credential-sanitizing exception boundaries.
-5. **Zero External Runtime Footprint**: The entire runtime runs on standard Python 3.11+, making it completely transparent, reproducible, and easily defensible in technical architecture interviews.
+SHAR addresses these risks through explicit defense-in-depth boundaries:
+1. **Safety & Permission Isolation**: Tools declare typed parameter schemas (`ToolParameter`) and caller permissions (`required_permissions`), verified both when listing tools and immediately before execution inside `ToolOrchestratorBridge`.
+2. **Deterministic Self-Healing**: `FailureDetector` and `DiagnosisEngine` classify failures and diagnose root causes offline; `RecoveryPolicy` gates retries and fallbacks behind idempotency, timeout-safety, retry-cap, and wall-clock budget checks.
+3. **Decoupled Output Verification**: Raw execution success (`TaskOutcome.SUCCESS`) is kept distinct from semantic correctness (`VerificationStatus.VERIFIED` via `OutputVerifier` and `Agent` goal verification).
+4. **Provider-Agnostic LLM Deliberation**: `LLMPlanner` interacts through the `LLMProvider` protocol inside bounded `max_steps` and `max_tool_calls` caps, enforcing credential sanitization (`shar.security`) and preserving multi-turn Gemini `thought_signature` tokens.
+5. **Visual Runtime Observability (Optional Dashboard)**: A local Python HTTP adapter (`dashboard/backend`) and React + Vite + TypeScript console (`dashboard/frontend`) execute real SHAR orchestration runs and inspect genuine attempt records, policy decisions, verification verdicts, and structured JSON logs without adding runtime dependencies to `src/shar`.
 
 ---
 
 ## Architecture Overview
 
-SHAR implements a multi-layer pipeline architecture where each component has distinct, isolated responsibilities:
+SHAR separates deterministic task recovery, tool permission governance, agent planning, and optional UI visualization into isolated layers:
 
+```mermaid
+flowchart TD
+    UI["Optional React Dashboard (dashboard/frontend)"] -->|"HTTP /api (Vite Proxy)"| API["Local HTTP API Adapter (dashboard/backend)"]
+    Host["Host Application / CLI"] --> Agent["Agent Coordination Layer (Agent, ScriptedPlanner / LLMPlanner)"]
+    Agent -->|"Tool Listing & Invocation"| Bridge["Tool Integration Layer (ToolOrchestratorBridge, ToolRegistry)"]
+    Agent -->|"Deliberation (LLMPlanner only)"| Provider["LLM Provider Layer (LLMProvider / GeminiProvider)"]
+    Provider -->|"HTTPS REST + x-goog-api-key"| Gemini["External Gemini API (Optional Live Mode)"]
+    API -->|"run_scenario()"| Orchestrator
+    Bridge -->|"execute(Task)"| Orchestrator["RecoveryOrchestrator"]
+    Orchestrator --> Runner["TaskRunner (ThreadPoolExecutor)"]
+    Orchestrator --> Detector["FailureDetector"]
+    Detector --> Diagnosis["DiagnosisEngine"]
+    Diagnosis --> Policy["RecoveryPolicy (Safety Gates)"]
+    Orchestrator --> Verifier["OutputVerifier"]
+    Orchestrator -.->|"Observational Only"| Memory["RecoveryMemory (Bounded FIFO)"]
 ```
-[ User Goal / Host Application ]
-               │
-               ▼
-   [ Agent Coordination Layer ]  ◄── (Agent, AgentPlanner: ScriptedPlanner or LLMPlanner)
-               │
-               ├──────────────────────────┐
-               ▼                          ▼
-    [ LLM Provider Layer ]     [ Tool Integration Layer ]
-    (GeminiProvider,           (ToolOrchestratorBridge,
-     LLMProvider protocol,      ToolRegistry, ToolSpec,
-     models: FunctionCall,      ToolParameter)
-     LLMMessage, LLMResponse)             │
-                                          ▼
-                               [ Recovery Orchestration ]
-                               (RecoveryOrchestrator, RecoveryPolicy,
-                                RecoveryMemory, TaskRunner, OutputVerifier)
+
+### Recovery Execution & Decision Flow
+
+```mermaid
+flowchart LR
+    Start["Task Submitted"] --> Run["Attempt via TaskRunner"]
+    Run -->|Success| Verify["OutputVerifier Check"]
+    Verify --> Done["Return RecoveryResult (with VerificationResult)"]
+    Run -->|Failure / Timeout / Validation Error| Classify["FailureDetector (TRANSIENT / PERMANENT / UNKNOWN)"]
+    Classify --> Diagnose["DiagnosisEngine (Root Cause & Confidence)"]
+    Diagnose --> Gate{"RecoveryPolicy Safety Gates"}
+    Gate -->|"Retryable + Idempotent + Timeout Safe + Within Retries & Budget"| Sleep["Backoff (+ Optional Jitter)"] --> Run
+    Gate -->|"Fallback Configured & Depth <= max_fallback_depth"| Fallback["Delegate to Fallback Task"]
+    Gate -->|"Permanent / Non-Idempotent / Unsafe Timeout / Budget or Retries Exhausted"| Terminal["Halt & Return Terminal Failure Status"]
 ```
 
 ### Component Responsibilities
 
-1. **Task Execution (`Task`, `TaskRunner`)**:
-   * Encapsulates units of work with arguments, execution-time validators, deadlines (`timeout_seconds`), and idempotency declarations.
-   * Dispatches timed tasks to an internal `ThreadPoolExecutor`.
-   * **Safety Boundary**: Accurately accounts for the fact that CPython worker threads cannot be forcibly killed externally upon timeout.
-2. **Failure Detection & Diagnosis (`FailureDetector`, `DiagnosisEngine`)**:
-   * Deterministically classifies execution failures into `TRANSIENT`, `PERMANENT`, or `UNKNOWN` based on exception registries.
-   * Diagnoses structured root causes without external LLM or network dependencies.
-3. **Recovery Policy (`RecoveryPolicy`)**:
-   * Pure decision engine evaluating 5 safety gates: failure category, idempotency confirmation, timeout retry authorization, retry caps, and cumulative recovery budgets.
-   * Authorizes exponential backoff delays with optional bounded jitter.
-   * Refuses retries or fallback transitions on timed-out tasks unless `safe_to_retry_on_timeout` was explicitly declared.
-4. **Recovery Orchestrator (`RecoveryOrchestrator`)**:
-   * Loop controller coordinating execution attempts, backoff sleeps, bounded fallback delegation (`max_fallback_depth`), and attempt history tracking.
-   * Enforces wall-clock recovery budgets across all attempts and fallback tasks.
-5. **Output Verification & Memory (`OutputVerifier`, `RecoveryMemory`)**:
-   * Decouples raw execution success from semantic output correctness. Enforces strict boolean verification invariants.
-   * Maintains a bounded, thread-safe FIFO memory capturing anonymized recovery metadata for statistical observation without influencing policy decisions.
-6. **Tool Integration (`ToolRegistry`, `ToolOrchestratorBridge`)**:
-   * Defines typed parameters (`ToolParameter`) with strict validation (including a guard preventing `bool` from passing as `int`).
-   * Enforces caller permissions immediately before execution at the bridge boundary.
-   * Validates fallback tool permissions independently to prevent privilege escalation.
-7. **Agent Coordination (`Agent`, `ScriptedPlanner`)**:
-   * Coordinates multi-step goal execution through the tool bridge.
-   * Enforces strict step limits (`max_steps`) and tool-call caps (`max_tool_calls`) prior to invocation.
-   * Keeps tool-level verification distinct from overall goal-level verification.
-8. **LLM Deliberation & Provider Layer (`LLMPlanner`, `GeminiProvider`, `LLMProvider`)**:
-   * `LLMProvider` protocol defines an abstract interface for text generation and structured tool calling.
-   * `LLMPlanner` formats goal and step history into bounded conversation turns, validates candidate tool calls against available `ToolSpec` definitions, and translates model outcomes into immutable `AgentAction` decisions.
-   * `GeminiProvider` provides a zero-dependency standard-library (`urllib.request`) adapter for the Google Gemini REST API.
-   * Preserves provider continuation tokens (`thoughtSignature` / `thought_signature`) required by Gemini 3 thinking models across multi-turn function calls.
-   * Enforces header-based authentication (`x-goog-api-key`), credential sanitization, timeout controls, and 10MB response-size caps.
+| Component | Module | Responsibility |
+| :--- | :--- | :--- |
+| **Task Execution** | `shar.runner` (`TaskRunner`) | Dispatches callables (with optional `timeout_seconds` and output `validator`) in a `ThreadPoolExecutor`. Explicitly tracks that CPython cannot forcibly kill blocked worker threads upon timeout. |
+| **Failure Detection** | `shar.detector` (`FailureDetector`) | Classifies failures into `TRANSIENT`, `PERMANENT`, or `UNKNOWN` using exact exception registries (`DEFAULT_TRANSIENT_EXCEPTIONS`, `DEFAULT_PERMANENT_EXCEPTIONS`) plus timeout/validation states. |
+| **Diagnosis Engine** | `shar.diagnosis` (`DiagnosisEngine`) | Maps classification and `DiagnosticContext` into structured `Diagnosis` objects (`root_cause`, `confidence`, `description`, `missing_info`) offline. |
+| **Recovery Policy** | `shar.policy` (`RecoveryPolicy`) | Evaluates safety gates (category, `is_idempotent`, `safe_to_retry_on_timeout`, `max_retries`, cumulative `recovery_budget_seconds`) and computes exponential backoff with optional jitter. Never executes tasks or sleeps itself. |
+| **Orchestrator** | `shar.orchestrator` (`RecoveryOrchestrator`) | Drives the attempt loop, executes backoff sleeps, manages bounded fallback delegation (`max_fallback_depth`, default `1`), runs verification, and records attempt history. |
+| **Verification & Memory** | `shar.verifier`, `shar.memory` | `OutputVerifier` enforces strict boolean verification invariants (`VERIFIED`, `FAILED`, `INCONCLUSIVE`, `UNVERIFIED`). `RecoveryMemory` maintains a thread-safe bounded FIFO log for observation only—it never alters policy decisions. |
+| **Tool Integration** | `shar.tools` | `ToolParameter`, `ToolSpec`, `ToolRegistry`, and `ToolOrchestratorBridge` validate arguments (rejecting `bool` as `int`), recheck caller permissions at execution time, and check fallback permissions independently. |
+| **Agent Layer** | `shar.agent` | `Agent` coordinates multi-step execution via `bridge.list_tools()` and `bridge.execute()`, enforcing `max_steps` and `max_tool_calls`, and distinguishing tool verification from `goal_verifier`. Supports `ScriptedPlanner` and `LLMPlanner`. |
+| **LLM & Gemini Layer** | `shar.llm` | `LLMProvider` protocol, immutable `LLMMessage` / `LLMResponse` / `FunctionCall` models, bounded `LLMPlanner`, and standard-library `GeminiProvider` (`urllib.request`, `x-goog-api-key` header, `thought_signature` round-trip preservation, 10 MB response cap). |
+| **Security & Logging** | `shar.security`, `shar.logger` | Structured `JsonFormatter` preserving correlation IDs and safe extra fields while redacting API keys, tokens, Bearer headers, and JSON-quoted credentials across logs and `LLMError` messages. |
+| **Dashboard Backend** | `dashboard/backend/` | Standard-library `ThreadingHTTPServer` bound strictly to `127.0.0.1` (`scenarios.py`, `serializer.py`, `server.py`) capturing run-scoped `JsonFormatter` logs and serializing genuine `RecoveryResult` objects. |
+| **Dashboard Frontend** | `dashboard/frontend/` | React + Vite + TypeScript dark-console UI displaying overview metrics, scenario runner, interactive recovery timeline, failure/diagnosis/policy inspector, verification output, and searchable structured logs. |
 
 ---
 
-## Current Status & Implemented Phases
+## Implemented vs. Demonstration vs. Planned Scope
 
-* **Phase 1**: Core runtime foundation (`Task`, `TaskRunner`, structured JSON logging).
-* **Phase 2**: Failure detection and diagnosis engine.
-* **Phase 3**: Recovery policy engine and recovery orchestration.
-* **Phase 4**: Output verification and observational recovery memory.
-* **Phase 5**: Deterministic evaluation suite and 3-baseline benchmark harness.
-* **Phase 6**: Permission-aware tool integration (`ToolSpec`, `ToolRegistry`, `ToolOrchestratorBridge`) and bounded agent coordination (`Agent`, `ScriptedPlanner`, `AgentResult`).
-* **Phase 7**: Provider-independent LLM contracts and models (`LLMMessage`, `LLMResponse`, `FunctionCall`), bounded `LLMPlanner`, standard-library `GeminiProvider`, cryptographic `thought_signature` preservation, offline test suite expansion, and controlled Gemini smoke tests.
-
-### Design Boundary Clarifications
-* **Dual Planning Modes**: SHAR supports both deterministic scripted execution (`ScriptedPlanner`) for predictable testing and autonomous model-based deliberation (`LLMPlanner`) for dynamic goals.
-* **Tool-Level vs. Goal-Level Verification**: Goal verification (`goal_verifier` on `Agent`) validates final task success independently of individual tool execution. While tools *can* declare a verifier on their `ToolSpec`, not every tool requires or declares one.
-* **Benchmark Scope**: Benchmark results reflect deterministic project test workloads and do not constitute independent real-world operational guarantees.
-* **Educational & Portfolio Scope**: Built as a demonstrative runtime for systems/agent architecture interviews; not intended as a multi-tenant production cloud platform.
+* **Implemented Core Runtime (`src/shar/`)**: Deterministic execution, failure classification, diagnosis, gated recovery policies, bounded fallback, verification, observational recovery memory, permissioned tools, `ScriptedPlanner`, `LLMPlanner`, `GeminiProvider`, and credential sanitization.
+* **Deterministic Dashboard Demonstration (`dashboard/`)**: Runs offline scenarios through real SHAR runtime components (`source: "real_shar_runtime"`). Scenario definitions are marked `is_demonstration: true` so demonstration inputs are clearly separated from real runtime execution traces and logs.
+* **Optional Live Gemini Mode (`scripts/gemini_smoke_test.py`)**: Manual verification utility for live Gemini text generation and single-tool calling. Disabled by default and never executed during automated offline tests.
+* **Not Yet Implemented / Planned**: Additional dashboard scenarios (permanent failure, fallback, timeout, verification failure), automated browser E2E UI tests, parallel multi-tool calling in `LLMPlanner`, and interactive custom-task/live-LLM controls in the dashboard UI.
 
 ---
 
@@ -100,52 +87,84 @@ SHAR implements a multi-layer pipeline architecture where each component has dis
 
 ```text
 self-healing-agent-runtime/
-├── benchmarks/
-│   ├── results/                  # Generated benchmark output (git-ignored)
-│   └── run_benchmark.py          # Standalone 11-workload benchmark harness
-├── scripts/
-│   └── gemini_smoke_test.py      # Controlled live smoke-test utility (text & tool modes)
-├── src/
-│   ├── main.py                   # Sample application entry point
-│   └── shar/                     # Core runtime package
-│       ├── __init__.py           # Public API exports
-│       ├── agent.py              # Agent coordinator and ScriptedPlanner
-│       ├── detector.py           # Failure classification
-│       ├── diagnosis.py          # Root cause analysis
-│       ├── logger.py             # Structured JSON logger
-│       ├── memory.py             # Observational recovery memory
-│       ├── models.py             # Core dataclasses and enums
-│       ├── orchestrator.py       # RecoveryOrchestrator loop
-│       ├── policy.py             # Gated recovery decision engine
-│       ├── runner.py             # TaskRunner and thread pool management
-│       ├── tools.py              # ToolParameter, ToolSpec, ToolOrchestratorBridge
-│       ├── verifier.py           # OutputVerifier
-│       └── llm/                  # Phase 7 LLM integration package
-│           ├── __init__.py       # LLM module public exports
-│           ├── gemini.py         # Standard-library Gemini REST API adapter
-│           ├── models.py         # Normalized LLM data models & exception hierarchy
-│           ├── planner.py        # Generic LLMPlanner implementing AgentPlanner
-│           └── provider.py       # LLMProvider protocol specification
-├── tests/                        # Comprehensive test suite (462 offline tests)
-│   ├── test_agent.py             # Agent deliberation and ScriptedPlanner tests
-│   ├── test_benchmark_metrics.py # Benchmark metrics validation
-│   ├── test_detector.py          # Failure classification tests
-│   ├── test_diagnosis.py         # Root-cause analysis tests
-│   ├── test_evaluation_scenarios.py # 18 end-to-end evaluation scenarios
-│   ├── test_gemini_provider.py   # GeminiProvider offline tests with mock transport
-│   ├── test_llm_models.py        # LLM data models and credential sanitization tests
-│   ├── test_llm_planner.py       # LLMPlanner bounded history and validation tests
-│   ├── test_memory.py            # Observational recovery memory tests
-│   ├── test_orchestrator.py      # Recovery orchestrator loop and policy tests
-│   ├── test_policy.py            # Recovery policy safety gate tests
-│   ├── test_recovery_models.py   # Core dataclasses and invariant tests
-│   ├── test_runner.py            # TaskRunner thread pool execution tests
-│   ├── test_smoke_test.py        # Deterministic smoke test harness tests
-│   ├── test_tools.py             # ToolSpec, ToolRegistry, and Bridge permission tests
-│   └── test_verifier.py          # OutputVerifier tests
+├── AGENTS.md                        # Coding conventions & invariants for AI coding agents
+├── README.md                        # Project overview, usage, dashboard, and testing guide
+├── pyproject.toml                   # Python package metadata (zero runtime dependencies) and pytest config
 ├── .gitignore
-├── pyproject.toml                # Project metadata and pytest configuration
-└── README.md
+├── docs/
+│   └── DEVELOPMENT_HANDOVER.md      # Technical architecture & OpenAI Codex handover guide
+├── benchmarks/
+│   ├── run_benchmark.py             # 11-workload deterministic 3-baseline benchmark harness
+│   └── results/                     # Generated benchmark JSON output (git-ignored)
+├── dashboard/
+│   ├── __init__.py
+│   ├── backend/
+│   │   ├── __init__.py
+│   │   ├── scenarios.py             # Deterministic runtime scenarios with run-scoped JSON logging
+│   │   ├── serializer.py            # JSON serialization for RecoveryResult & diagnostic artifacts
+│   │   └── server.py                # 127.0.0.1 HTTP API adapter (/api/health, /api/scenarios, /api/run)
+│   └── frontend/
+│       ├── index.html
+│       ├── package.json             # React, Vite, TypeScript, lucide-react
+│       ├── package-lock.json        # Pinned frontend dependency lockfile
+│       ├── tsconfig.json
+│       ├── vite.config.ts           # Dev server (127.0.0.1:5173) + /api proxy to 127.0.0.1:8000
+│       └── src/
+│           ├── api.ts               # Typed API client & DashboardApiError
+│           ├── App.tsx              # Main dashboard container & state orchestration
+│           ├── main.tsx             # React mount entrypoint
+│           ├── styles.css           # Dark developer-console styling
+│           ├── types.ts             # TypeScript interfaces matching serializer.py
+│           └── components/
+│               ├── OverviewCards.tsx
+│               ├── ScenarioRunner.tsx
+│               ├── RecoveryTimeline.tsx
+│               ├── FailureDiagnosisPolicy.tsx
+│               ├── VerificationPanel.tsx
+│               └── StructuredLogsPanel.tsx
+├── scripts/
+│   └── gemini_smoke_test.py         # Optional manual live Gemini smoke test (text & tool modes)
+├── src/
+│   ├── main.py                      # Minimal TaskRunner CLI example
+│   └── shar/
+│       ├── __init__.py
+│       ├── agent.py                 # Agent, AgentPlanner, ScriptedPlanner, AgentAction, AgentResult
+│       ├── detector.py              # FailureDetector & exception registries
+│       ├── diagnosis.py             # DiagnosisEngine
+│       ├── logger.py                # Structured JsonFormatter & setup_logger
+│       ├── memory.py                # Observational RecoveryMemory
+│       ├── models.py                # Core dataclasses & status enums
+│       ├── orchestrator.py          # RecoveryOrchestrator loop controller
+│       ├── policy.py                # RecoveryPolicy safety gates & backoff calculator
+│       ├── runner.py                # TaskRunner & timeout execution boundary
+│       ├── security.py              # Credential & sensitive metadata redaction
+│       ├── tools.py                 # ToolParameter, ToolSpec, ToolRegistry, ToolOrchestratorBridge
+│       ├── verifier.py              # OutputVerifier
+│       └── llm/
+│           ├── __init__.py
+│           ├── gemini.py            # Standard-library GeminiProvider & thought_signature preservation
+│           ├── models.py            # Normalized LLM models & sanitized LLMError hierarchy
+│           ├── planner.py           # Bounded provider-independent LLMPlanner
+│           └── provider.py          # LLMProvider protocol
+└── tests/                           # 469 offline unit, scenario, API, and regression tests
+    ├── test_agent.py
+    ├── test_benchmark_metrics.py
+    ├── test_dashboard_api.py
+    ├── test_detector.py
+    ├── test_diagnosis.py
+    ├── test_evaluation_scenarios.py
+    ├── test_gemini_provider.py
+    ├── test_llm_models.py
+    ├── test_llm_planner.py
+    ├── test_logger.py
+    ├── test_memory.py
+    ├── test_orchestrator.py
+    ├── test_policy.py
+    ├── test_recovery_models.py
+    ├── test_runner.py
+    ├── test_smoke_test.py
+    ├── test_tools.py
+    └── test_verifier.py
 ```
 
 ---
@@ -153,11 +172,10 @@ self-healing-agent-runtime/
 ## Prerequisites & Setup
 
 ### Prerequisites
-* Python `>= 3.11` (Tested on Python 3.14.3 on Windows).
-* Virtual environment (`venv`).
+* **Python `>= 3.11`** (verified on Python 3.14.3 on Windows).
+* **Node.js & npm** (for the optional React dashboard; verified with Node `v24.19.0` / npm `11.17.0`).
 
-### Setup
-Clone the repository and set up a virtual environment:
+### 1. Python Environment Setup
 
 ```powershell
 # Create virtual environment
@@ -166,259 +184,177 @@ python -m venv .venv
 # Activate virtual environment (Windows PowerShell)
 .venv\Scripts\Activate.ps1
 
-# Activate virtual environment (Linux/macOS)
-source .venv/bin/activate
+# Linux / macOS equivalent:
+# source .venv/bin/activate
 
-# Install development dependencies (pytest)
-pip install pytest>=8.0
+# Install test dependency (SHAR core requires zero external runtime dependencies)
+.venv\Scripts\python -m pip install "pytest>=8.0"
+```
+
+### 2. Frontend Dashboard Setup (Optional)
+
+```powershell
+npm --prefix dashboard/frontend install
+```
+
+To build the production TypeScript & Vite bundle:
+
+```powershell
+npm --prefix dashboard/frontend run build
 ```
 
 ---
 
-## Running Offline Tests & Benchmarks
+## Launching the Local SHAR Dashboard
 
-All unit, scenario, and integration tests run **100% offline** without network requests, API keys, or external service dependencies. Mock transports and synthetic providers are used to test error handling, timeouts, safety filters, and response serialization deterministically.
+The dashboard runs as two local loopback processes communicating over `/api` via Vite's development proxy (`http://127.0.0.1:5173` → `http://127.0.0.1:8000`).
 
-### 1. Run the Pytest Suite
-Execute all 462 offline tests (latest verified result: **462 passed**):
+### 1. Start the Python Dashboard Backend API
 
 ```powershell
-# Run complete test suite quietly
-.venv\Scripts\pytest -q
-
-# Run specific LLM, agent, and tool test suites with verbose output
-.venv\Scripts\pytest tests/test_llm_models.py tests/test_llm_planner.py tests/test_gemini_provider.py tests/test_agent.py -v
+.venv\Scripts\python -m dashboard.backend.server
 ```
 
-### 2. Run the Benchmark Harness
-SHAR includes a deterministic benchmark evaluating 11 representative workloads across three distinct operational baselines:
-* **Baseline A (Unassisted)**: Single-attempt execution via `TaskRunner` with recovery disabled.
-* **Baseline B (Self-Healing)**: Full recovery orchestration (retries, backoff, fallbacks, verifiers) with memory disabled.
-* **Baseline C (SHAR + Memory)**: Full recovery orchestration with observational `RecoveryMemory` enabled.
+Optional port override (`127.0.0.1` binding is enforced in code and cannot be overridden to a public interface):
+
+```powershell
+.venv\Scripts\python -m dashboard.backend.server --port 8000
+```
+
+### 2. Start the React + Vite Frontend
+
+In a second terminal:
+
+```powershell
+npm --prefix dashboard/frontend run dev
+```
+
+Open `http://127.0.0.1:5173` in your browser.
+
+### 3. Using the Dashboard
+
+1. Confirm the **Runtime API** overview card reports `Connected` (`SHAR v0.1.0`, `mode: offline_deterministic`).
+2. Select a scenario in **Scenario Runner** and click **Run Selected Scenario**.
+3. Inspect the real runtime trace returned from `POST /api/run`:
+   * **Overview Cards**: execution status, total attempts, total elapsed time, and verification status.
+   * **Recovery Timeline**: step-by-step chronological attempts; click any attempt card to focus diagnostics.
+   * **Failure, Diagnosis & Recovery Policy**: inspected attempt's `ClassificationResult`, `Diagnosis` (`root_cause`, `confidence`, `description`, `missing_info`), and `RecoveryDecision` (`action`, `delay_seconds`, `is_safe_to_retry`, budget flags).
+   * **Output Verification & Final Result**: `OutputVerifier` verdict (`verified`, verifier function name, reason) and serialized `final_result`.
+   * **Structured Execution Logs**: real `JsonFormatter` log entries filterable by severity (`ALL`, `INFO`, `WARNING`, `ERROR`) and search query, with expandable raw JSON payloads.
+
+### Available Demonstration Scenarios
+
+| Scenario ID | Title | Runtime Flow |
+| :--- | :--- | :--- |
+| `transient_retry_success` | Transient Failure -> Permitted Retry -> Verified Recovery | Runs idempotent `sync_inventory_records`: Attempt 1 raises `ConnectionError` → `FailureDetector` (`transient`) → `DiagnosisEngine` (`network_connectivity`) → `RecoveryPolicy` authorizes `retry` (`0.02s` backoff) → Attempt 2 succeeds → `OutputVerifier` (`verify_sync_output`) returns `verified`. |
+
+### Dashboard API Endpoints
+
+| Method & Path | Purpose | Response Highlights |
+| :--- | :--- | :--- |
+| `GET /api/health` | Runtime readiness probe | `{"status": "ok", "runtime": "shar", "version": "0.1.0", "python_version": "...", "mode": "offline_deterministic"}` |
+| `GET /api/scenarios` | Lists registered scenarios | `{"scenarios": [{scenario_id, title, description, expected_flow, is_demonstration}]}` |
+| `POST /api/run` | Executes `{"scenario_id": "..."}` in SHAR | Returns `{"source": "real_shar_runtime", "scenario": ..., "task_config": ..., "recovery_result": ..., "logs": [...]}` (or `400`/`404` JSON errors for malformed requests or unknown IDs) |
+
+---
+
+## Testing & Verification
+
+All unit, scenario, agent, provider, and dashboard backend tests run **100% offline** using synthetic callables, mock HTTP transports, and loopback test servers.
+
+### Run the Complete Python Test Suite
+Latest verified baseline: **469 passed, 0 failed**.
+
+```powershell
+.venv\Scripts\python -m pytest -q
+```
+
+Run targeted suites:
+
+```powershell
+# Dashboard backend & HTTP API integration tests
+.venv\Scripts\python -m pytest tests/test_dashboard_api.py -v
+
+# LLM, agent, and tool permission tests
+.venv\Scripts\python -m pytest tests/test_llm_models.py tests/test_llm_planner.py tests/test_gemini_provider.py tests/test_agent.py tests/test_tools.py -v
+```
+
+### Verify Frontend Compilation & Bundle
+
+```powershell
+npm --prefix dashboard/frontend run build
+```
+
+---
+
+## Benchmarks
+
+SHAR includes a deterministic 11-workload evaluation harness ([`benchmarks/run_benchmark.py`](benchmarks/run_benchmark.py)) comparing three operational configurations:
+* **Baseline A (Unassisted)**: Single-attempt `TaskRunner` execution without retries, fallbacks, or policy gating.
+* **Baseline B (Self-Healing)**: Full `RecoveryOrchestrator` pipeline (retries, backoff, fallback, `OutputVerifier`) with memory disabled.
+* **Baseline C (SHAR + Observational Memory)**: Full `RecoveryOrchestrator` pipeline with `RecoveryMemory` enabled.
+
+Run the benchmark:
 
 ```powershell
 .venv\Scripts\python benchmarks/run_benchmark.py
 ```
 
-*Note: Under identical workloads, Baselines B and C produce 100% identical execution and verification verdicts, demonstrating that `RecoveryMemory` is purely observational and does not alter policy decisions.*
+Observed benchmark metrics recorded on the 11 deterministic project workloads:
+* **Baseline A**: `5 / 11` execution success (`45.45%`), `2 / 11` verified success (`18.18%`), `0 / 6` eligible recoveries (`0.00%`), `1.00` average attempts.
+* **Baseline B & Baseline C (identical results)**: `7 / 11` execution success (`63.64%`), `4 / 11` verified success (`36.36%`), `2 / 6` eligible recoveries (`33.33%`), `1 / 1` fallback recovery (`100.00%`), `1.36` average attempts, `+18.18%` execution and verified gain over Baseline A. Baseline C recorded `4` `RecoveryMemory` entries with zero change to execution counts or verification outcomes (`b_and_c_identical_execution = true`, `b_and_c_identical_verification = true`).
+
+*Benchmark scope note: These numbers reflect the 11 synthetic project workloads designed to test recovery paths and safety gates, not external production workloads.*
 
 ---
 
-## Live Gemini Smoke Testing
+## Optional Live Gemini Smoke Testing
 
-SHAR includes an optional manual smoke test script ([`scripts/gemini_smoke_test.py`](scripts/gemini_smoke_test.py)) to verify live connectivity and multi-turn tool calling with the Google Gemini API.
-
-> [!IMPORTANT]
-> The smoke test requires a valid Google Gemini API key. Offline unit and scenario tests do **not** require an API key and never make network calls.
-
-### 1. Configure the API Key Safely
-Set the `GEMINI_API_KEY` environment variable in your terminal session before running live tests. Never hard-code credentials in files or commit them to source control.
+[`scripts/gemini_smoke_test.py`](scripts/gemini_smoke_test.py) provides manual live connectivity and multi-turn tool-calling verification against the Google Gemini API.
 
 ```powershell
-# Windows PowerShell
+# Set API key in current session only (never commit credentials)
 $env:GEMINI_API_KEY = "your-api-key-here"
 
-# Windows Command Prompt (CMD)
-set GEMINI_API_KEY=your-api-key-here
-
-# Linux / macOS (bash / zsh)
-export GEMINI_API_KEY="your-api-key-here"
-```
-
-### 2. Model Selection (Optional)
-The smoke test targets `gemini-3.8-flash` by default. You can override the target model using either:
-* The `--model <name>` CLI argument (highest precedence).
-* The `GEMINI_MODEL` environment variable.
-
-Configuration precedence: `--model` CLI argument > `GEMINI_MODEL` environment variable > `gemini-3.8-flash` default.
-
-```powershell
-# Optional: set default model via environment variable
+# Optional model override precedence: --model CLI > GEMINI_MODEL env var > gemini-3.8-flash default
 $env:GEMINI_MODEL = "gemini-3.6-flash"
 
-# Or pass explicitly via CLI
+# Single-turn text smoke test
 .venv\Scripts\python scripts/gemini_smoke_test.py text --model gemini-3.6-flash
-```
 
-### 3. Run Single-Turn Text Smoke Test
-Sends a single low-token generation request (`"Reply with exactly the single word: PONG"`) to verify network connectivity, authentication, and token reporting:
-
-```powershell
-.venv\Scripts\python scripts/gemini_smoke_test.py text
-# Or with explicit model override:
-.venv\Scripts\python scripts/gemini_smoke_test.py text --model gemini-3.6-flash
-```
-
-### 4. Run Controlled Multi-Turn Tool Calling Smoke Test
-Executes a bounded deliberation loop where Gemini invokes a harmless in-memory demo tool (`add_integers(a=18, b=24)`):
-* The tool requires the trusted `math_operations` permission.
-* Execution is bounded by `max_steps=3` and `max_tool_calls=2`.
-* Tests Turn 1 function call extraction, Turn 1 local execution, Turn 2 deliberation with preserved cryptographic `thoughtSignature`, and final goal verification.
-
-```powershell
-.venv\Scripts\python scripts/gemini_smoke_test.py tool
-# Or with explicit model override:
+# Bounded multi-turn tool-calling smoke test (add_integers with math_operations permission)
 .venv\Scripts\python scripts/gemini_smoke_test.py tool --model gemini-3.6-flash
 ```
 
-**Verified Live Result (Gemini 3.6 Flash)**:
-* `add_integers(18, 24)` returned `42`.
-* Follow-up Gemini request succeeded with `thought_signature` context intact.
-* Agent status concluded as `completed (verified=True)` with 1 tool call executed in 2 deliberation steps.
+**Recorded Live Verification (Gemini 3.6 Flash)**:
+* Executed `add_integers(18, 24)` → `42` under the `math_operations` permission, preserved `thought_signature` across the follow-up turn, and returned final agent status `completed (verified=True)` across `2` steps and `1` tool call. (Note: `add_integers` in the smoke test uses goal-level verification rather than a per-tool verifier.)
 
 ---
 
-## Usage Examples
+## Current Limitations
 
-### 1. Basic Task Execution with Self-Healing Recovery
-
-```python
-from shar import RecoveryOrchestrator, Task
-
-attempts = 0
-
-def flaky_network_call(endpoint: str) -> dict:
-    global attempts
-    attempts += 1
-    if attempts < 2:
-        raise ConnectionError("Temporary upstream reset")
-    return {"status": "ok", "endpoint": endpoint}
-
-# Configure an idempotent task with retry and verification boundaries
-task = Task(
-    name="fetch_user_data",
-    callable=flaky_network_call,
-    kwargs={"endpoint": "/api/v1/users"},
-    is_idempotent=True,
-    max_retries=2,
-    backoff_base_delay=0.01,
-    verifier=lambda out: isinstance(out, dict) and out.get("status") == "ok",
-)
-
-with RecoveryOrchestrator() as orchestrator:
-    result = orchestrator.execute(task)
-
-print(f"Status: {result.status.value}")           # recovered_via_retry
-print(f"Total attempts: {result.total_attempts}") # 2
-print(f"Verified: {result.is_verified}")           # True
-print(f"Output: {result.final_result.output}")     # {'status': 'ok', 'endpoint': '/api/v1/users'}
-```
-
-### 2. Multi-Step Workflow with ScriptedPlanner
-
-```python
-from shar import (
-    Agent,
-    AgentAction,
-    AgentActionType,
-    ScriptedPlanner,
-    ToolOrchestratorBridge,
-    ToolParameter,
-    ToolRegistry,
-    ToolSpec,
-)
-
-# 1. Register tools
-registry = ToolRegistry()
-registry.register(ToolSpec(
-    name="get_reading",
-    description="Fetches raw sensor reading",
-    callable=lambda sensor_id: 45.0,
-    parameters=(ToolParameter(name="sensor_id", type=str),),
-    is_idempotent=True,
-))
-registry.register(ToolSpec(
-    name="calibrate",
-    description="Calibrates reading with verified multiplier",
-    callable=lambda raw_val, offset: (raw_val + offset) * 1.1,
-    parameters=(
-        ToolParameter(name="raw_val", type=float),
-        ToolParameter(name="offset", type=float),
-    ),
-    is_idempotent=True,
-    verifier=lambda out: isinstance(out, float) and out > 0.0,
-))
-
-# 2. Define deterministic planning sequence
-def plan_chain(goal, tools, history):
-    if len(history) == 0:
-        return AgentAction(AgentActionType.TOOL_CALL, tool_name="get_reading", arguments={"sensor_id": "sensor_A"})
-    if len(history) == 1:
-        raw = history[0].tool_result.output
-        return AgentAction(AgentActionType.TOOL_CALL, tool_name="calibrate", arguments={"raw_val": raw, "offset": 5.0})
-    if len(history) == 2:
-        calibrated = history[1].tool_result.output
-        return AgentAction(AgentActionType.FINISH, output={"calibrated_reading": calibrated})
-    return AgentAction(AgentActionType.FAIL)
-
-# 3. Execute via Agent
-bridge = ToolOrchestratorBridge(registry)
-agent = Agent(bridge=bridge, planner=ScriptedPlanner(plan_chain), max_steps=5, max_tool_calls=5)
-
-result = agent.run("Calibrate sensor A reading")
-
-print(f"Agent Status: {result.status.value}")   # completed
-print(f"Total Steps: {result.total_steps}")     # 3
-print(f"Tool Calls: {result.total_tool_calls}") # 2
-print(f"Final Output: {result.output}")         # {'calibrated_reading': 55.0}
-```
-
-### 3. Autonomous Deliberation with LLMPlanner & GeminiProvider
-
-```python
-from shar import Agent, ToolOrchestratorBridge, ToolParameter, ToolRegistry, ToolSpec
-from shar.llm import GeminiProvider, LLMPlanner
-
-# 1. Register permission-governed tools
-registry = ToolRegistry()
-registry.register(ToolSpec(
-    name="calculate_tax",
-    description="Calculates sales tax for an amount and rate",
-    callable=lambda amount, rate: round(amount * rate, 2),
-    parameters=(
-        ToolParameter(name="amount", type=float, description="Subtotal amount"),
-        ToolParameter(name="rate", type=float, description="Tax rate decimal"),
-    ),
-    required_permissions=frozenset({"financial_operations"}),
-    is_idempotent=True,
-))
-
-# 2. Initialize standard-library GeminiProvider and LLMPlanner
-provider = GeminiProvider(model="gemini-3.6-flash")
-planner = LLMPlanner(provider=provider, max_history_steps=5, timeout_seconds=30.0)
-
-# 3. Initialize Agent with verification boundary
-bridge = ToolOrchestratorBridge(registry)
-agent = Agent(
-    bridge=bridge,
-    planner=planner,
-    max_steps=4,
-    max_tool_calls=2,
-    goal_verifier=lambda out: "16.5" in str(out) or out == 16.5,
-)
-
-# 4. Run agent with explicit caller permissions
-result = agent.run(
-    goal="Calculate tax on 150.0 at a 0.11 rate and provide the final amount.",
-    caller_permissions=frozenset({"financial_operations"}),
-)
-
-print(f"Success: {result.is_success}")           # True
-print(f"Verified: {result.is_verified}")         # True
-print(f"Output: {result.output}")               # 16.5
-```
+1. **Sequential Single-Tool Deliberation**: `LLMPlanner` processes one tool call per step and explicitly rejects multi-call parallel responses.
+2. **Single Dashboard Scenario**: `dashboard/backend/scenarios.py` currently registers one demonstration scenario (`transient_retry_success`).
+3. **No Automated Frontend Browser/UI Tests**: The TypeScript compiler (`tsc -b`), Vite production build, backend API tests, and proxy round-trips are verified; dedicated React component or Playwright browser tests are not yet implemented.
+4. **CPython Thread Termination Constraint**: Worker threads blocked on synchronous I/O cannot be forcibly killed on timeout; `TaskRunner` marks the task `TIMEOUT`, logs the limitation, and relies on `RecoveryPolicy` (`safe_to_retry_on_timeout`) to prevent unsafe duplicate retries.
+5. **Live LLM Model & Quota Dependence**: Default `gemini-3.8-flash` may require explicit `--model` / `GEMINI_MODEL` overrides depending on account access and quota availability.
 
 ---
 
-## Known Scope Boundaries & Limitations
+## Handover & Future Development
 
-1. **Sequential Tool Deliberation**: The current agent loop processes one tool call per deliberation step. Parallel tool calls (multiple function calls emitted in a single turn) are currently rejected as unsupported by `LLMPlanner`.
-2. **Model Identifier Overrides**: The default model is `gemini-3.8-flash`. In environments with quota restrictions on preview models, alternative available models (such as `gemini-3.6-flash`) should be passed explicitly when initializing `GeminiProvider(model=...)`.
-3. **Offline Mocks vs. Live API Behavior**: Offline tests verify structural adherence, encoding, and error classification with synthetic payloads. Live API latency, reasoning token consumption, and model availability depend on Google's remote service.
-4. **CPython Thread Cancellation**: In accordance with CPython thread execution mechanics, worker threads that encounter blocking system I/O cannot be forcibly terminated on timeout; `TaskRunner` reliably flags the timeout, logs the zombie thread warning, and prevents downstream corruption.
+For architecture deep-dives, engineering rationale, invariants, and prioritized next steps when continuing development (including in OpenAI Codex), see:
+* [`docs/DEVELOPMENT_HANDOVER.md`](docs/DEVELOPMENT_HANDOVER.md) — Complete engineering handover reference
+* [`AGENTS.md`](AGENTS.md) — Repository rules, commands, and invariants for coding agents
+
+### Suggested Next Steps
+1. Expand `dashboard/backend/scenarios.py` with additional deterministic scenarios (permanent failure halt, non-idempotent block, fallback recovery, timeout gate, and verification failure).
+2. Add frontend unit/integration tests (e.g., Vitest + React Testing Library) and optional browser E2E smoke checks.
+3. Evaluate controlled support for parallel tool calls or configurable dashboard scenario parameters without weakening permission/idempotency gates.
+4. Add tool-level `verifier` assertions to more demonstration workflows alongside goal-level verification.
 
 ---
 
 ## License
 
-This project is developed as an educational portfolio and technical showcase project. See repository settings for distribution permissions.
+Developed as an individual portfolio and engineering systems project. See repository settings for licensing terms.

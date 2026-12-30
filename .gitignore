@@ -1,7 +1,35 @@
+# Python virtual environments and caches
 .venv/
+venv/
 __pycache__/
+*.py[cod]
 *.pyc
-.env
+*$py.class
 .pytest_cache/
 *.egg-info/
+
+# Coverage artifacts
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Environment and secret files (preserve example templates)
+.env
+.env.*
+!.env.example
+
+# Frontend dependencies and build artifacts (retain package-lock.json)
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Logs and temporary artifacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Generated benchmark output
 benchmarks/results/
