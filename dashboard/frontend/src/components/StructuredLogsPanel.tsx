@@ -1,4 +1,10 @@
-import { ChevronDown, ChevronRight, Filter, Search, Terminal } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Filter,
+  Search,
+  Terminal,
+} from "lucide-react";
 import { useMemo, useState } from "react";
 import type { ScenarioRunResponse, StructuredLogEntry } from "../types";
 
@@ -31,7 +37,9 @@ function getLevelClass(level: string): string {
   }
 }
 
-function extractContextChips(entry: StructuredLogEntry): Array<{ key: string; value: string }> {
+function extractContextChips(
+  entry: StructuredLogEntry,
+): Array<{ key: string; value: string }> {
   const chips: Array<{ key: string; value: string }> = [];
   const candidateKeys: Array<keyof StructuredLogEntry> = [
     "attempt_number",
@@ -69,7 +77,10 @@ export function StructuredLogsPanel({ runResult }: StructuredLogsPanelProps) {
     return logs
       .map((entry, idx) => ({ entry, idx }))
       .filter(({ entry }) => {
-        if (levelFilter !== "ALL" && entry.level.toUpperCase() !== levelFilter) {
+        if (
+          levelFilter !== "ALL" &&
+          entry.level.toUpperCase() !== levelFilter
+        ) {
           return false;
         }
         if (!query) {
@@ -97,7 +108,11 @@ export function StructuredLogsPanel({ runResult }: StructuredLogsPanelProps) {
         </div>
 
         <div className="logs-controls">
-          <div className="level-filter" role="group" aria-label="Filter log level">
+          <div
+            className="level-filter"
+            role="group"
+            aria-label="Filter log level"
+          >
             <Filter size={13} className="level-filter__icon" />
             {LOG_LEVELS.map((lvl) => (
               <button
@@ -129,10 +144,13 @@ export function StructuredLogsPanel({ runResult }: StructuredLogsPanelProps) {
           <div className="empty-state">
             <Terminal size={22} />
             <div>
-              <p className="empty-state__title">No structured logs captured yet</p>
+              <p className="empty-state__title">
+                No structured logs captured yet
+              </p>
               <p className="empty-state__desc">
-                SHAR emits structured JSON records via JsonFormatter on every lifecycle step. Run
-                a scenario to inspect real logs captured from the run-scoped handler.
+                SHAR emits structured JSON records via JsonFormatter on every
+                lifecycle step. Run a scenario to inspect real logs captured
+                from the run-scoped handler.
               </p>
             </div>
           </div>
@@ -161,9 +179,15 @@ export function StructuredLogsPanel({ runResult }: StructuredLogsPanelProps) {
                     aria-expanded={isExpanded}
                   >
                     <span className="log-row__chevron">
-                      {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                      {isExpanded ? (
+                        <ChevronDown size={14} />
+                      ) : (
+                        <ChevronRight size={14} />
+                      )}
                     </span>
-                    <code className="log-row__time">{formatTimestamp(entry.timestamp)}</code>
+                    <code className="log-row__time">
+                      {formatTimestamp(entry.timestamp)}
+                    </code>
                     <span className={`badge ${getLevelClass(entry.level)}`}>
                       {entry.level}
                     </span>
@@ -174,7 +198,10 @@ export function StructuredLogsPanel({ runResult }: StructuredLogsPanelProps) {
                   {chips.length > 0 && (
                     <div className="log-row__chips">
                       {chips.map((chip) => (
-                        <span key={chip.key} className="mono-chip mono-chip--subtle">
+                        <span
+                          key={chip.key}
+                          className="mono-chip mono-chip--subtle"
+                        >
                           {chip.key}={chip.value}
                         </span>
                       ))}
@@ -183,7 +210,9 @@ export function StructuredLogsPanel({ runResult }: StructuredLogsPanelProps) {
 
                   {isExpanded && (
                     <div className="log-row__details">
-                      <pre className="json-pre">{JSON.stringify(entry, null, 2)}</pre>
+                      <pre className="json-pre">
+                        {JSON.stringify(entry, null, 2)}
+                      </pre>
                     </div>
                   )}
                 </div>

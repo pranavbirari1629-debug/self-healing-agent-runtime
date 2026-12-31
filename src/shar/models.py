@@ -8,10 +8,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from math import isfinite
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 if TYPE_CHECKING:
     from shar.detector import ClassificationResult
+    from shar.tools import ToolSpec
 
 
 class TaskOutcome(str, Enum):
@@ -83,25 +85,61 @@ class Task:
     verifier: Optional[Callable[[Any], bool]] = None
 
     def __post_init__(self) -> None:
-        if self.max_retries < 0:
-            raise ValueError(f"max_retries must be non-negative, got {self.max_retries}")
-        if self.timeout_seconds is not None and self.timeout_seconds < 0:
-            raise ValueError(f"timeout_seconds must be non-negative, got {self.timeout_seconds}")
-        if self.recovery_budget_seconds is not None and self.recovery_budget_seconds < 0:
-            raise ValueError(
-                f"recovery_budget_seconds must be non-negative, got {self.recovery_budget_seconds}"
-            )
-        if self.backoff_base_delay < 0:
-            raise ValueError(f"backoff_base_delay must be non-negative, got {self.backoff_base_delay}")
-        if self.backoff_max_delay < 0:
-            raise ValueError(f"backoff_max_delay must be non-negative, got {self.backoff_max_delay}")
-        if self.backoff_max_delay < self.backoff_base_delay:
-            raise ValueError(
-                f"backoff_max_delay ({self.backoff_max_delay}) cannot be less than "
-                f"backoff_base_delay ({self.backoff_base_delay})"
-            )
-        if self.backoff_factor < 1.0:
-            raise ValueError(f"backoff_factor must be >= 1.0, got {self.backoff_factor}")
+        validate_recovery_config(self)
+
+
+def validate_recovery_config(config: Task | ToolSpec) -> None:
+    """Keep tool registration and task execution on the same recovery contract."""
+    # NaN silently defeats comparisons. A truthy "false" must never authorize a retry.
+    for key in ("is_idempotent", "safe_to_retry_on_timeout", "jitter"):
+        if type(getattr(config, key)) is not bool:
+            raise ValueError(f"{key} must be a boolean")
+    if type(config.max_retries) is not int:
+        raise ValueError("max_retries must be an integer")
+    for key in (
+        "timeout_seconds",
+        "recovery_budget_seconds",
+        "backoff_base_delay",
+        "backoff_factor",
+        "backoff_max_delay",
+    ):
+        value = getattr(config, key)
+        if value is None and key in ("timeout_seconds", "recovery_budget_seconds"):
+            continue
+        try:
+            valid = type(value) in (float, int) and isfinite(value)
+        except OverflowError:
+            valid = False
+        if not valid:
+            raise ValueError(f"{key} must be a finite number")
+    if config.max_retries < 0:
+        raise ValueError(f"max_retries must be non-negative, got {config.max_retries}")
+    if config.timeout_seconds is not None and config.timeout_seconds < 0:
+        raise ValueError(
+            f"timeout_seconds must be non-negative, got {config.timeout_seconds}"
+        )
+    if (
+        config.recovery_budget_seconds is not None
+        and config.recovery_budget_seconds < 0
+    ):
+        raise ValueError(
+            f"recovery_budget_seconds must be non-negative, got {config.recovery_budget_seconds}"
+        )
+    if config.backoff_base_delay < 0:
+        raise ValueError(
+            f"backoff_base_delay must be non-negative, got {config.backoff_base_delay}"
+        )
+    if config.backoff_max_delay < 0:
+        raise ValueError(
+            f"backoff_max_delay must be non-negative, got {config.backoff_max_delay}"
+        )
+    if config.backoff_max_delay < config.backoff_base_delay:
+        raise ValueError(
+            f"backoff_max_delay ({config.backoff_max_delay}) cannot be less than "
+            f"backoff_base_delay ({config.backoff_base_delay})"
+        )
+    if config.backoff_factor < 1.0:
+        raise ValueError(f"backoff_factor must be >= 1.0, got {config.backoff_factor}")
 
 
 @dataclass

@@ -42,7 +42,9 @@ async function parseJsonResponse<T>(response: Response): Promise<T> {
   return parsed as T;
 }
 
-export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
+export async function fetchHealth(
+  signal?: AbortSignal,
+): Promise<HealthResponse> {
   try {
     const res = await fetch("/api/health", { method: "GET", signal });
     return await parseJsonResponse<HealthResponse>(res);
@@ -78,13 +80,14 @@ export async function fetchScenarios(
 
 export async function runScenarioRequest(
   scenarioId: string,
+  adaptive: boolean,
   signal?: AbortSignal,
 ): Promise<ScenarioRunResponse> {
   try {
     const res = await fetch("/api/run", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ scenario_id: scenarioId }),
+      body: JSON.stringify({ scenario_id: scenarioId, adaptive }),
       signal,
     });
     return await parseJsonResponse<ScenarioRunResponse>(res);
@@ -98,4 +101,28 @@ export async function runScenarioRequest(
       "backend_unavailable",
     );
   }
+}
+
+export async function evaluate<T>(path: string, planner?: string): Promise<T> {
+  const res = await fetch("/api/" + path, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(planner === "gemini" ? { "X-SHAR-Live": "confirm" } : {}),
+    },
+    body: JSON.stringify({ planner }),
+  });
+  return parseJsonResponse<T>(res);
+}
+
+export async function compareScenario(scenario_id: string) {
+  const response = await fetch("/api/compare", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ scenario_id }),
+  });
+  const { runs } = await parseJsonResponse<{ runs: ScenarioRunResponse[] }>(
+    response,
+  );
+  return runs;
 }

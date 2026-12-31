@@ -1,4 +1,5 @@
 export interface HealthResponse {
+  live_enabled: boolean;
   status: string;
   runtime: string;
   version: string;
@@ -147,6 +148,8 @@ export interface StructuredLogEntry {
 }
 
 export interface ScenarioRunResponse {
+  policy?: string;
+  adaptive?: boolean;
   source: string;
   scenario: ScenarioMetadata;
   task_config: TaskConfigSummary;
@@ -158,4 +161,47 @@ export interface ApiErrorPayload {
   error: string;
   message: string;
   available_scenarios?: string[];
+}
+
+export interface AgentRun {
+  planner: string;
+  status: string;
+  verified: boolean;
+  output: string | null;
+  error: string | null;
+  goal: string;
+  tool_calls: number;
+  elapsed_ms: number;
+  steps: {
+    action: string;
+    tool: string | null;
+    status: string | null;
+    recovery: RecoveryResultData | null;
+  }[];
+}
+export interface Benchmark {
+  benchmark_metadata: { scenario_count: number };
+  scenarios: { name: string; description: string }[];
+  baselines: Record<
+    string,
+    {
+      metrics: {
+        execution_success_count: number;
+        verified_success_count: number;
+        total_execution_attempts: number;
+        memory_entries_recorded: number;
+      };
+      workflow_details: {
+        status: string;
+        is_success: boolean;
+        is_verified: boolean;
+        verification_status: string | null;
+        attempts: number;
+      }[];
+    }
+  >;
+  comparison_summary: {
+    b_and_c_identical_execution: boolean;
+    b_and_c_identical_verification: boolean;
+  };
 }

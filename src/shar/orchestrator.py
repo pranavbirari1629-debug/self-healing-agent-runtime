@@ -27,6 +27,7 @@ from shar.models import (
     TaskResult,
     VerificationResult,
     VerificationStatus,
+    validate_recovery_config,
 )
 from shar.memory import RecoveryMemory, RecoveryMemoryEntry
 from shar.policy import RecoveryPolicy
@@ -65,6 +66,7 @@ class RecoveryOrchestrator:
         max_fallback_depth: int = 1,
         verifier: Optional[OutputVerifier] = None,
         memory: Optional[RecoveryMemory] = None,
+        adaptive: bool = False,
     ) -> None:
         """Initializes the RecoveryOrchestrator.
 
@@ -78,6 +80,7 @@ class RecoveryOrchestrator:
             time_fn: Injected monotonic clock for timing and budgets.
             max_fallback_depth: Maximum recursion depth for fallback tasks (defaults to 1).
             verifier: OutputVerifier instance. Created if omitted.
+            adaptive: Escalate repeated matching failures within one run before another retry.
             memory: Optional RecoveryMemory instance for observing completed recovery workflows.
         """
         if (
@@ -99,6 +102,7 @@ class RecoveryOrchestrator:
         self._max_fallback_depth = max_fallback_depth
         self._verifier = verifier or OutputVerifier()
         self._memory = memory
+        self._adaptive = adaptive
 
     def close(self) -> None:
         """Closes the underlying TaskRunner if owned by this orchestrator."""
@@ -142,6 +146,8 @@ class RecoveryOrchestrator:
         final_diagnosis: Optional[Diagnosis] = None
 
         while True:
+            # Tasks are mutable. Recheck edited configurations and fallback tasks.
+            validate_recovery_config(current_task)
             # 1. Overall budget check before task invocation
             elapsed_total = self._time_fn() - start_time
             effective_budget = self._get_effective_budget(root_recovery_budget, current_task)
@@ -269,6 +275,23 @@ class RecoveryOrchestrator:
                     correlation_id=cid,
                     final_diagnosis=final_diagnosis,
                 )
+
+            # Optional veto only. Never authorize a new action or consult cross-run memory.
+            if (
+                self._adaptive
+                and decision.action == RecoveryAction.RETRY
+                and fallback_depth == 0
+                and attempts
+                and attempts[-1].diagnosis is not None
+                and attempts[-1].diagnosis.root_cause == diagnosis.root_cause
+                and attempts[-1].task_result.exception_type == task_result.exception_type
+                and attempts[-1].task_result.failure_type == task_result.failure_type
+            ):
+                decision = RecoveryDecision(
+                    action=RecoveryAction.ESCALATE,
+                    reason="Adaptive stop after two consecutive matching failures. Review the dependency before retrying.",
+                )
+                self._logger.warning(decision.reason, extra={"task_name": task.name, "correlation_id": cid})
 
             # Record failed attempt details
             record = AttemptRecord(

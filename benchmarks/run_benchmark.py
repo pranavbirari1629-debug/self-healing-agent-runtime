@@ -2,7 +2,7 @@
 """Deterministic Benchmark Harness for Self-Healing AI Agent Runtime (SHAR).
 
 This module provides a reproducible, standalone benchmark evaluating runtime performance
-and reliability characteristics across three distinct operational baselines:
+and reliability characteristics across four distinct operational baselines:
 
   Baseline A: Ordinary Task Execution (No Recovery / Unassisted)
               Executes each task attempt once via TaskRunner without retries,
@@ -16,6 +16,8 @@ and reliability characteristics across three distinct operational baselines:
               Full recovery orchestration with bounded, observational recovery memory
               capturing completed recovery experiences.
 
+  Baseline D: Self-healing with an opt-in, run-local repeated failure guard.
+
 Architectural Invariant Verified:
   Under identical deterministic workloads, Baselines B and C produce 100% identical
   execution outcomes, attempt counts, and verification verdicts because RecoveryMemory
@@ -24,14 +26,15 @@ Architectural Invariant Verified:
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+import argparse
 import json
 import logging
-from pathlib import Path
 import platform
 import sys
 import time
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 # Ensure repository root and src directory are on sys.path
@@ -43,22 +46,19 @@ if str(SRC_PATH) not in sys.path:
 from shar.memory import RecoveryMemory
 from shar.models import (
     AttemptRecord,
-    RecoveryAction,
     RecoveryResult,
     RecoveryStatus,
     Task,
-    TaskOutcome,
-    TaskResult,
     VerificationStatus,
 )
 from shar.orchestrator import RecoveryOrchestrator
 from shar.runner import TaskRunner
 from shar.verifier import OutputVerifier
 
-
 # ---------------------------------------------------------------------------
 # Simulation Utilities (Mock Clock and Sleeper)
 # ---------------------------------------------------------------------------
+
 
 class MockClock:
     """Monotonic simulated clock for reproducible, zero-delay benchmark timing."""
@@ -90,6 +90,7 @@ class MockSleeper:
 # Benchmark Workload Scenario Definition
 # ---------------------------------------------------------------------------
 
+
 @dataclass(frozen=True)
 class BenchmarkScenario:
     """A representative workload definition generating fresh tasks per execution."""
@@ -100,7 +101,7 @@ class BenchmarkScenario:
 
 
 def build_benchmark_scenarios() -> list[BenchmarkScenario]:
-    """Constructs the canonical suite of 11 deterministic evaluation workloads."""
+    """Constructs the canonical suite of 16 deterministic evaluation workloads."""
 
     def make_ordinary_success(clock: MockClock) -> Task:
         return Task(
@@ -223,6 +224,55 @@ def build_benchmark_scenarios() -> list[BenchmarkScenario]:
             verifier=faulty_verifier,
         )
 
+    def late_recovery(clock: MockClock) -> Task:
+        outcomes = iter([False, False, True])
+
+        def read():
+            if not next(outcomes):
+                raise ConnectionError("Dependency warming up")
+            return 24
+
+        return Task(
+            name="late_recovery",
+            callable=read,
+            is_idempotent=True,
+            max_retries=2,
+            verifier=lambda value: value == 24,
+        )
+
+    def unavailable():
+        raise ConnectionError("Dependency unavailable")
+
+    class UnclassifiedError(Exception):
+        pass
+
+    def unexpected():
+        raise UnclassifiedError("Unknown failure")
+
+    def backup_failure(clock: MockClock) -> Task:
+        backup = Task(
+            name="unavailable_backup", callable=unavailable, is_idempotent=True
+        )
+        return Task(
+            name="backup_failure",
+            callable=unavailable,
+            is_idempotent=True,
+            max_retries=0,
+            fallback=backup,
+        )
+
+    def bad_backup(clock: MockClock) -> Task:
+        backup = Task(
+            name="stale_cache", callable=lambda: 23, verifier=lambda v: v == 24
+        )
+        return Task(
+            name="bad_backup",
+            callable=unavailable,
+            is_idempotent=True,
+            max_retries=0,
+            fallback=backup,
+        )
+
     return [
         BenchmarkScenario(
             name="ordinary_success",
@@ -279,12 +329,36 @@ def build_benchmark_scenarios() -> list[BenchmarkScenario]:
             description="Execution succeeds but output verifier throws an unexpected exception",
             task_factory=make_verification_inconclusive,
         ),
+        BenchmarkScenario(
+            "late_recovery", "Service returns on attempt three", late_recovery
+        ),
+        BenchmarkScenario(
+            "backup_failure", "Primary and backup both fail", backup_failure
+        ),
+        BenchmarkScenario(
+            "bad_backup", "Backup runs but returns stale data", bad_backup
+        ),
+        BenchmarkScenario(
+            "unknown_error",
+            "Unclassified exception blocks retries",
+            lambda _: Task(
+                name="unknown_error", callable=unexpected, is_idempotent=True
+            ),
+        ),
+        BenchmarkScenario(
+            "invalid_output",
+            "Structural validation rejects an empty payload",
+            lambda _: Task(
+                name="invalid_output", callable=list, validator=bool, is_idempotent=True
+            ),
+        ),
     ]
 
 
 # ---------------------------------------------------------------------------
 # Metrics Data Model & Calculation
 # ---------------------------------------------------------------------------
+
 
 @dataclass(frozen=True)
 class BenchmarkMetrics:
@@ -367,51 +441,56 @@ def calculate_benchmark_metrics(
 
     # Recovery denominator: workflows whose first execution attempt failed
     eligible_recovery = sum(
-        1 for r in results
-        if r.attempts and not r.attempts[0].task_result.is_success
+        1 for r in results if r.attempts and not r.attempts[0].task_result.is_success
     )
     successful_recoveries = sum(
-        1 for r in results
-        if r.status in (RecoveryStatus.RECOVERED_VIA_RETRY, RecoveryStatus.RECOVERED_VIA_FALLBACK)
+        1
+        for r in results
+        if r.status
+        in (RecoveryStatus.RECOVERED_VIA_RETRY, RecoveryStatus.RECOVERED_VIA_FALLBACK)
     )
 
     total_attempts = sum(r.total_attempts for r in results)
 
     retry_exhaustions = sum(
-        1 for r in results
-        if r.status == RecoveryStatus.FAILED_RETRIES_EXHAUSTED
+        1 for r in results if r.status == RecoveryStatus.FAILED_RETRIES_EXHAUSTED
     )
 
     # Budget exhaustion count (labeled budget exhaustion, not budget violation)
     budget_exhaustions = sum(
-        1 for r in results
-        if r.status == RecoveryStatus.FAILED_BUDGET_EXCEEDED
+        1 for r in results if r.status == RecoveryStatus.FAILED_BUDGET_EXCEEDED
     )
 
     # Fallback denominator: workflows that actually executed a fallback task attempt
     attempted_fallbacks = sum(
-        1 for r in results
+        1
+        for r in results
         if (
             r.status == RecoveryStatus.RECOVERED_VIA_FALLBACK
             or any(a.task_name != r.task_name for a in r.attempts)
         )
     )
     successful_fallbacks = sum(
-        1 for r in results
-        if r.status == RecoveryStatus.RECOVERED_VIA_FALLBACK
+        1 for r in results if r.status == RecoveryStatus.RECOVERED_VIA_FALLBACK
     )
 
     ver_failed = sum(
-        1 for r in results
-        if r.verification is not None and r.verification.status == VerificationStatus.FAILED
+        1
+        for r in results
+        if r.verification is not None
+        and r.verification.status == VerificationStatus.FAILED
     )
     ver_inconclusive = sum(
-        1 for r in results
-        if r.verification is not None and r.verification.status == VerificationStatus.INCONCLUSIVE
+        1
+        for r in results
+        if r.verification is not None
+        and r.verification.status == VerificationStatus.INCONCLUSIVE
     )
     ver_unverified = sum(
-        1 for r in results
-        if r.verification is None or r.verification.status == VerificationStatus.UNVERIFIED
+        1
+        for r in results
+        if r.verification is None
+        or r.verification.status == VerificationStatus.UNVERIFIED
     )
 
     return BenchmarkMetrics(
@@ -422,14 +501,18 @@ def calculate_benchmark_metrics(
         verified_success_rate=verified_successes / total,
         eligible_recovery_count=eligible_recovery,
         successful_recovery_count=successful_recoveries,
-        recovery_success_rate=successful_recoveries / eligible_recovery if eligible_recovery > 0 else 0.0,
+        recovery_success_rate=successful_recoveries / eligible_recovery
+        if eligible_recovery > 0
+        else 0.0,
         total_execution_attempts=total_attempts,
         average_execution_attempts=total_attempts / total,
         retry_exhaustion_count=retry_exhaustions,
         budget_exhaustion_count=budget_exhaustions,
         attempted_fallback_count=attempted_fallbacks,
         successful_fallback_count=successful_fallbacks,
-        fallback_success_rate=successful_fallbacks / attempted_fallbacks if attempted_fallbacks > 0 else 0.0,
+        fallback_success_rate=successful_fallbacks / attempted_fallbacks
+        if attempted_fallbacks > 0
+        else 0.0,
         verification_failed_count=ver_failed,
         verification_inconclusive_count=ver_inconclusive,
         verification_unverified_count=ver_unverified,
@@ -442,6 +525,7 @@ def calculate_benchmark_metrics(
 # ---------------------------------------------------------------------------
 # Baseline Runners
 # ---------------------------------------------------------------------------
+
 
 def run_baseline_a(
     scenarios: list[BenchmarkScenario],
@@ -497,6 +581,8 @@ def run_baseline_b(
     scenarios: list[BenchmarkScenario],
     clock: Optional[MockClock] = None,
     sleeper: Optional[MockSleeper] = None,
+    *,
+    adaptive: bool = False,
 ) -> tuple[list[RecoveryResult], BenchmarkMetrics]:
     """Runs workloads through self-healing orchestrator with verification and no memory."""
     runner = TaskRunner()
@@ -507,6 +593,7 @@ def run_baseline_b(
         sleep_fn=slp.sleep,
         time_fn=clk.time,
         memory=None,
+        adaptive=adaptive,
     )
     start_wall = time.perf_counter()
 
@@ -514,7 +601,10 @@ def run_baseline_b(
     try:
         for scenario in scenarios:
             task = scenario.task_factory(clk)
-            res = orchestrator.execute(task, correlation_id=f"benchmark-b-{scenario.name}")
+            res = orchestrator.execute(
+                task,
+                correlation_id=f"benchmark-{'d' if adaptive else 'b'}-{scenario.name}",
+            )
             results.append(res)
     finally:
         orchestrator.close()
@@ -547,20 +637,25 @@ def run_baseline_c(
     try:
         for scenario in scenarios:
             task = scenario.task_factory(clk)
-            res = orchestrator.execute(task, correlation_id=f"benchmark-c-{scenario.name}")
+            res = orchestrator.execute(
+                task, correlation_id=f"benchmark-c-{scenario.name}"
+            )
             results.append(res)
     finally:
         orchestrator.close()
         runner.close()
 
     elapsed = time.perf_counter() - start_wall
-    metrics = calculate_benchmark_metrics(results, memory=memory, elapsed_time_s=elapsed)
+    metrics = calculate_benchmark_metrics(
+        results, memory=memory, elapsed_time_s=elapsed
+    )
     return results, metrics, memory
 
 
 # ---------------------------------------------------------------------------
 # Formatting and Reporting
 # ---------------------------------------------------------------------------
+
 
 def format_terminal_summary(
     metrics_a: BenchmarkMetrics,
@@ -580,7 +675,7 @@ def format_terminal_summary(
         f"{'Execution Success Rate':<38} {metrics_a.execution_success_rate * 100:>5.1f}%{'':<14} {metrics_b.execution_success_rate * 100:>5.1f}%{'':<14} {metrics_c.execution_success_rate * 100:>5.1f}%",
         f"{'Verified Successes':<38} {metrics_a.verified_success_count:<20} {metrics_b.verified_success_count:<20} {metrics_c.verified_success_count:<20}",
         f"{'Verified Success Rate':<38} {metrics_a.verified_success_rate * 100:>5.1f}%{'':<14} {metrics_b.verified_success_rate * 100:>5.1f}%{'':<14} {metrics_c.verified_success_rate * 100:>5.1f}%",
-        f"{'Workflows Eligible for Recovery':<38} {metrics_a.eligible_recovery_count:<20} {metrics_b.eligible_recovery_count:<20} {metrics_c.eligible_recovery_count:<20}",
+        f"{'First-attempt Failures':<38} {metrics_a.eligible_recovery_count:<20} {metrics_b.eligible_recovery_count:<20} {metrics_c.eligible_recovery_count:<20}",
         f"{'Successful Recoveries':<38} {metrics_a.successful_recovery_count:<20} {metrics_b.successful_recovery_count:<20} {metrics_c.successful_recovery_count:<20}",
         f"{'Recovery Success Rate':<38} {metrics_a.recovery_success_rate * 100:>5.1f}%{'':<14} {metrics_b.recovery_success_rate * 100:>5.1f}%{'':<14} {metrics_c.recovery_success_rate * 100:>5.1f}%",
         f"{'Attempted Fallbacks':<38} {metrics_a.attempted_fallback_count:<20} {metrics_b.attempted_fallback_count:<20} {metrics_c.attempted_fallback_count:<20}",
@@ -596,11 +691,28 @@ def format_terminal_summary(
         f"{'Memory Entries Recorded':<38} {metrics_a.memory_entries_recorded:<20} {metrics_b.memory_entries_recorded:<20} {metrics_c.memory_entries_recorded:<20}",
         f"{'Memory Recording Errors':<38} {'None (N/A)':<20} {'None (N/A)':<20} {'None (logged)':<20}",
         "-" * 102,
-        "ARCHITECTURAL INVARIANCE AUDIT: Baselines B and C produced 100% IDENTICAL execution and",
-        "verification outcomes. Confirms RecoveryMemory is strictly observational.",
         "=" * 102,
     ]
     return "\n".join(lines)
+
+
+def _workflow_details(results: list[RecoveryResult], *, single_attempt=False):
+    """Baseline A has no classifier, so do not infer permanence from a failure."""
+    return [
+        {
+            "task_name": r.task_name,
+            "status": "failed_without_recovery"
+            if single_attempt and not r.is_success
+            else r.status.value,
+            "is_success": r.is_success,
+            "is_verified": r.is_verified,
+            "verification_status": r.verification.status.value
+            if r.verification
+            else None,
+            "attempts": r.total_attempts,
+        }
+        for r in results
+    ]
 
 
 def run_full_benchmark(
@@ -622,6 +734,7 @@ def run_full_benchmark(
             "shar.memory",
         )
     ]
+    prior_states = [lg.disabled for lg in loggers]
     if quiet:
         for lg in loggers:
             lg.disabled = True
@@ -635,18 +748,20 @@ def run_full_benchmark(
 
         results_a, metrics_a = run_baseline_a(scenarios)
         results_b, metrics_b = run_baseline_b(scenarios)
-        results_c, metrics_c, memory_c = run_baseline_c(scenarios)
+        results_c, metrics_c, _memory_c = run_baseline_c(scenarios)
+        results_d, metrics_d = run_baseline_b(scenarios, adaptive=True)
     finally:
         if quiet:
-            for lg in loggers:
-                lg.disabled = False
+            for lg, disabled in zip(loggers, prior_states):
+                lg.disabled = disabled
 
     # Verification of Baseline B vs Baseline C outcome equivalence
     b_and_c_identical_execution = all(
         rb.is_success == rc.is_success
         and rb.status == rc.status
         and rb.total_attempts == rc.total_attempts
-        for rb, rc in zip(results_b, results_c)
+        and rb.task_name == rc.task_name
+        for rb, rc in zip(results_b, results_c, strict=True)
     )
     b_and_c_identical_verification = all(
         (rb.verification is None and rc.verification is None)
@@ -656,7 +771,7 @@ def run_full_benchmark(
             and rb.verification.status == rc.verification.status
             and rb.verification.is_verified == rc.verification.is_verified
         )
-        for rb, rc in zip(results_b, results_c)
+        for rb, rc in zip(results_b, results_c, strict=True)
     )
 
     benchmark_report: dict[str, Any] = {
@@ -685,58 +800,45 @@ def run_full_benchmark(
                 "name": "Baseline A: Ordinary Task Execution (No Recovery)",
                 "description": "Single-attempt task execution without retries, fallbacks, or recovery policies.",
                 "metrics": metrics_a.to_dict(),
-                "workflow_details": [
-                    {
-                        "task_name": r.task_name,
-                        "status": r.status.value,
-                        "is_success": r.is_success,
-                        "is_verified": r.is_verified,
-                        "attempts": r.total_attempts,
-                    }
-                    for r in results_a
-                ],
+                "workflow_details": _workflow_details(results_a, single_attempt=True),
             },
             "baseline_b_self_healing": {
                 "name": "Baseline B: Self-Healing Execution with Verification",
                 "description": "Full recovery orchestration (retries, backoff, fallbacks, verifiers) without recovery memory.",
                 "metrics": metrics_b.to_dict(),
-                "workflow_details": [
-                    {
-                        "task_name": r.task_name,
-                        "status": r.status.value,
-                        "is_success": r.is_success,
-                        "is_verified": r.is_verified,
-                        "attempts": r.total_attempts,
-                    }
-                    for r in results_b
-                ],
+                "workflow_details": _workflow_details(results_b),
             },
             "baseline_c_observational_memory": {
                 "name": "Baseline C: Self-Healing with Observational Memory Enabled",
                 "description": "Full recovery orchestration with bounded, observational recovery memory recording completed workflows.",
                 "metrics": metrics_c.to_dict(),
-                "workflow_details": [
-                    {
-                        "task_name": r.task_name,
-                        "status": r.status.value,
-                        "is_success": r.is_success,
-                        "is_verified": r.is_verified,
-                        "attempts": r.total_attempts,
-                    }
-                    for r in results_c
-                ],
+                "workflow_details": _workflow_details(results_c),
+            },
+            "baseline_d_adaptive": {
+                "name": "Baseline D: Adaptive guard",
+                "description": "Escalate when the same diagnosis and exception repeat before a permitted retry.",
+                "metrics": metrics_d.to_dict(),
+                "workflow_details": _workflow_details(results_d),
             },
         },
         "comparison_summary": {
             "b_and_c_identical_execution": b_and_c_identical_execution,
             "b_and_c_identical_verification": b_and_c_identical_verification,
             "self_healing_execution_gain_pct": round(
-                (metrics_b.execution_success_rate - metrics_a.execution_success_rate) * 100, 2
+                (metrics_b.execution_success_rate - metrics_a.execution_success_rate)
+                * 100,
+                2,
             ),
             "self_healing_verified_gain_pct": round(
-                (metrics_b.verified_success_rate - metrics_a.verified_success_rate) * 100, 2
+                (metrics_b.verified_success_rate - metrics_a.verified_success_rate)
+                * 100,
+                2,
             ),
-            "memory_observation_impact": "Zero effect on recovery policies, attempt counts, or verification verdicts.",
+            "memory_observation_impact": (
+                "No observed outcome change."
+                if b_and_c_identical_execution and b_and_c_identical_verification
+                else "Outcome difference detected."
+            ),
         },
     }
 
@@ -746,6 +848,14 @@ def run_full_benchmark(
 
     terminal_summary = format_terminal_summary(metrics_a, metrics_b, metrics_c)
     print(terminal_summary)
+    print(
+        f"Memory invariance audit: execution={b_and_c_identical_execution}, "
+        f"verification={b_and_c_identical_verification}"
+    )
+    print(
+        f"Adaptive guard (D): {metrics_d.execution_success_count} executed, "
+        f"{metrics_d.verified_success_count} verified, {metrics_d.total_execution_attempts} attempts"
+    )
     print(f"\nJSON results written to: {json_path.resolve()}\n")
 
     return benchmark_report
@@ -753,7 +863,9 @@ def run_full_benchmark(
 
 def main() -> None:
     """CLI entrypoint for executing the benchmark harness."""
-    run_full_benchmark()
+    parser = argparse.ArgumentParser(description="Run the SHAR offline benchmark.")
+    parser.add_argument("--output-dir", type=Path)
+    run_full_benchmark(output_dir=parser.parse_args().output_dir)
 
 
 if __name__ == "__main__":

@@ -243,3 +243,72 @@ def test_shar_exports_phase4_models():
     assert "VerificationStatus" in shar.__all__
     assert "VerificationResult" in shar.__all__
     assert "OutputVerifier" in shar.__all__
+
+
+@pytest.mark.parametrize(
+    "field,bad",
+    [
+        ("max_retries", False),
+        ("max_retries", 1.1),
+        ("max_retries", float("nan")),
+        ("is_idempotent", "false"),
+        ("safe_to_retry_on_timeout", 1),
+        ("jitter", "no"),
+        ("timeout_seconds", True),
+        ("timeout_seconds", float("inf")),
+        ("recovery_budget_seconds", float("nan")),
+        ("backoff_max_delay", 10**500),
+        ("backoff_base_delay", float("nan")),
+        ("backoff_factor", float("inf")),
+    ],
+)
+def test_reject_ambiguous_policy_config(field, bad):
+    with pytest.raises(ValueError, match=field):
+        Task(name="safe_config", callable=lambda: None, **{field: bad})
+
+
+def test_large_retry_index_clamps_without_overflow():
+    from shar.policy import RecoveryPolicy
+
+    task = Task(name="outage", callable=lambda: None)
+    assert (
+        RecoveryPolicy().calculate_backoff_delay(task, 3000) == task.backoff_max_delay
+    )
+    task.backoff_base_delay = 0.0
+    assert RecoveryPolicy().calculate_backoff_delay(task, 3000) == 0.0
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "is_idempotent",
+        "safe_to_retry_on_timeout",
+        "is_read_only",
+        "max_retries",
+        "recovery_budget_seconds",
+    ],
+)
+def test_registry_declarations_follow_task_safety_rules(key):
+    from shar.tools import ToolSpec
+
+    with pytest.raises(ValueError, match=key):
+        ToolSpec(
+            name="unsafe",
+            description="invalid declaration",
+            callable=lambda: None,
+            **{key: "false"},
+        )
+
+
+def test_edited_task_cannot_use_a_string_to_authorize_retries():
+    from shar.orchestrator import RecoveryOrchestrator
+
+    calls = []
+    task = Task(name="edited", callable=lambda: calls.append("called"))
+    task.is_idempotent = "false"
+    with (
+        RecoveryOrchestrator() as engine,
+        pytest.raises(ValueError, match="is_idempotent"),
+    ):
+        engine.execute(task)
+    assert not calls

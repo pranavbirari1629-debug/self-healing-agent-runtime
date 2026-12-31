@@ -8,16 +8,8 @@
 - **Core Runtime & Failure Management (`src/shar/`)**: `Task`, `TaskResult`, `TaskRunner`, `FailureDetector`, `DiagnosisEngine`, `RecoveryPolicy`, `RecoveryOrchestrator`, `OutputVerifier`, `RecoveryMemory`, `JsonFormatter` (`logger.py`), and `security.py`.
 - **Tool & Agent Layer (`src/shar/tools.py`, `src/shar/agent.py`)**: `ToolParameter`, `ToolSpec`, `ToolRegistry`, `ToolOrchestratorBridge` (including public `list_tools(caller_permissions=...)`), `Agent`, `AgentPlanner`, `ScriptedPlanner`, `AgentAction`, `AgentStep`, and `AgentResult`.
 - **LLM & Gemini Layer (`src/shar/llm/`)**: `LLMProvider` protocol, `LLMMessage`, `LLMResponse`, `FunctionCall`, `LLMPlanner` (with fenced-JSON parsing and retrospective-prose false-positive guards), and standard-library `GeminiProvider` (`urllib.request`, `x-goog-api-key` header, `thought_signature` preservation, 10 MB response cap).
-- **Dashboard Backend (`dashboard/backend/`)**: Minimal loopback (`127.0.0.1:8000`) HTTP API executing real SHAR scenarios (`transient_retry_success`), capturing run-scoped `JsonFormatter` logs, and serializing `RecoveryResult` payloads (`source: "real_shar_runtime"`).
-- **Dashboard Frontend (`dashboard/frontend/`)**: React 19 + Vite 6 + TypeScript 5 + `lucide-react` console exposing `/api` via Vite proxy (`127.0.0.1:5173`), with 6 modular components (`OverviewCards`, `ScenarioRunner`, `RecoveryTimeline`, `FailureDiagnosisPolicy`, `VerificationPanel`, `StructuredLogsPanel`).
-- **Automated Verification & Benchmarks**: 469 offline Python tests (`tests/`), 3-baseline 11-workload deterministic benchmark (`benchmarks/run_benchmark.py`), and optional Gemini smoke tests (`scripts/gemini_smoke_test.py`).
-
-### Pending / Future Work
-- Expand `dashboard/backend/scenarios.py` with additional deterministic scenarios (permanent failure halt, non-idempotent retry block, fallback recovery, timeout gate, and verification failure).
-- Add automated frontend component/E2E tests (e.g., Vitest / Playwright).
-- Decide if `LLMPlanner` should eventually support parallel multi-tool calls or custom dashboard scenario inputs.
-
----
+- The local dashboard serves a prebuilt UI plus 17 offline scenarios, an agent workspace and a benchmark view. See the README for launch steps and measured results.
+- Browser tests live in `dashboard/frontend/e2e`. Python integration checks live in `tests/test_dashboard_api.py`.
 
 ## 2. Architecture & Component Responsibilities
 
@@ -31,7 +23,7 @@
 | **Agent & LLM** | `shar/agent.py`, `shar/llm/*` | `Agent.run()` calls `bridge.list_tools()`, invokes `planner.plan()`, enforces `max_steps` / `max_tool_calls`, executes tools via bridge, and verifies final goals. `LLMPlanner` translates turns to `LLMMessage` and validates returned `FunctionCall` specs. `GeminiProvider` handles Gemini REST formatting and preserves `thought_signature`. |
 | **Security & Logging** | `shar/security.py`, `shar/logger.py` | `sanitize_credentials()` and `sanitize_structured_value()` redact keys, Bearer headers, `sk-` tokens, `AIza` keys, and JSON-quoted secrets; `JsonFormatter` emits structured JSON logs while preserving correlation IDs and safe extra fields. |
 | **Dashboard Adapter** | `dashboard/backend/*` | `scenarios.py` runs isolated `RecoveryOrchestrator` runs with run-scoped `StringIO` log handlers; `serializer.py` converts dataclasses into JSON; `server.py` serves `ThreadingHTTPServer` on `127.0.0.1`. |
-| **Dashboard UI** | `dashboard/frontend/src/*` | Typed client (`api.ts`, `types.ts`) and 6 components rendering real runtime execution traces without fabricated data. |
+| **Dashboard UI** | `dashboard/frontend/src/*` | Typed client (`api.ts`, `types.ts`) and React components rendering real runtime execution traces without fabricated data. |
 
 ---
 
@@ -42,7 +34,7 @@
 2. In `Agent.run()`:
    - Calls `self._bridge.list_tools(caller_permissions=caller_permissions)` (never bypassing the bridge to access `ToolRegistry` internals).
    - Calls `planner.plan(goal, available_tools, history)`.
-   - Checks `max_steps` and `max_tool_calls`; if a `TOOL_CALL` is returned, invokes `bridge.execute(...)`.
+   - Checks `max_steps` and `max_tool_calls`; if a `TOOL_CALL` is returned, invokes `bridge.execute_tool(...)`.
    - `ToolOrchestratorBridge` re-validates primary tool permissions, fallback permissions, and typed arguments before invoking `RecoveryOrchestrator.execute(task)`.
 3. On `FINISH`, `Agent` optionally evaluates `goal_verifier` separately from individual tool verifiers and returns `AgentResult`.
 
@@ -57,78 +49,39 @@
      - Halts if `task.is_idempotent` is `False`.
      - Halts if failure is `TIMEOUT` and `task.safe_to_retry_on_timeout` is `False`.
      - Halts if `(attempt_number - 1) >= task.max_retries`.
-     - Computes exponential delay (`backoff_base_delay * backoff_factor ** (attempt_number - 1)` capped by `backoff_max_delay`, plus optional jitter) and halts if `elapsed_recovery_seconds + delay > recovery_budget_seconds`.
+     - Computes exponential delay (`backoff_base_delay * backoff_factor ** (attempt_number - 1)` capped by `backoff_max_delay`, plus optional jitter) and halts if `elapsed_recovery_seconds + delay >= recovery_budget_seconds`.
    - If `RecoveryAction.FALLBACK` is selected and `fallback_depth < max_fallback_depth`, executes `task.fallback` via bounded delegation.
 4. Optionally records terminal summary in `RecoveryMemory` inside a `try/except` observation wrapper that cannot fail execution or alter decisions.
 
 ---
 
-## 4. Dashboard API Endpoints & Payload Structure
+## 4. Local API
 
-Served exclusively on `127.0.0.1` (default port `8000`) by `dashboard.backend.server`:
+The server accepts JSON control requests up to 64 KiB. Bind only to 127.0.0.1. The default port is 8000. The prebuilt UI and API use the same origin.
 
-- **`GET /api/health`**
-  - Returns `{"status": "ok", "runtime": "shar", "version": "0.1.0", "python_version": "<py>", "mode": "offline_deterministic"}`.
-- **`GET /api/scenarios`**
-  - Returns `{"scenarios": [{scenario_id, title, description, expected_flow, is_demonstration}]}`.
-- **`POST /api/run`**
-  - Request body (max 64 KB, strict single-key validation): `{"scenario_id": "transient_retry_success"}`.
-  - Success (`200 OK`):
-    - `source`: `"real_shar_runtime"`
-    - `scenario`: demonstration metadata (`is_demonstration: true`)
-    - `task_config`: sanitized `Task` policy settings (booleans, retry caps, delays, validator/verifier presence)
-    - `recovery_result`: serialized `RecoveryResult` (`status`, `is_success`, `is_verified`, `total_attempts`, `total_elapsed_ms`, `correlation_id`, `final_result`, `final_diagnosis`, `verification`, `attempts[]`)
-    - `logs`: array of parsed JSON objects emitted by `shar.logger.JsonFormatter` for that exact `correlation_id`
-  - Error responses: `400` (`invalid_request`, `invalid_json`), `404` (`unknown_scenario`, `not_found`), `405` (`method_not_allowed`), `413` (`payload_too_large`).
+| Method and path | Parameters | Result |
+| --- | --- | --- |
+| GET /api/health | None | Runtime version, Python version and live availability |
+| GET /api/scenarios | None | Ordered scenario metadata |
+| POST /api/run | `{"scenario_id":"late_recovery","adaptive":true}` | Scenario, configuration, recovery, captured JSON logs and guard state |
+| POST /api/compare | `{"scenario_id":"late_recovery"}` | Three independent runs with policy names and individual logs |
+| POST /api/agent | `{"planner":"scripted"}` or `{"planner":"gemini"}` | Planner, steps, nested recovery, answer and goal verdict |
+| POST /api/benchmark | `{}` | Per-workflow results, metrics and invariance checks |
 
-Vite (`dashboard/frontend/vite.config.ts`) listens on `127.0.0.1:5173` and proxies `/api/*` → `http://127.0.0.1:8000`.
+A Gemini request needs an enabled server, credentials, model and the X-SHAR-Live header set to confirm. The header records UI intent. It is not authentication. A nonblocking lock serializes benchmark and agent work. Concurrent requests to those routes receive 409. Benchmark runs use a separate Python process and temporary report folder so logger settings cannot affect concurrent scenarios.
 
----
+## 5. Implementation decisions
 
-## 5. Environment Setup & Exact Run Commands
+- The lab now includes a timeout case beyond the 16 benchmark workloads. The timeout task waits briefly on a local event. The deadline returns control before the wait finishes. It cannot mutate external state and SHAR blocks a second attempt.
+- Comparison creates a fresh task, logger and correlation ID per policy. The single-attempt configuration removes fallback and sets the retry limit to zero. The terminal status comes from the ordinary orchestrator. The benchmark uses a dedicated baseline with its own status label.
+- Tool registration, task construction and orchestrator invocation share a configuration check. Retry counts require integers, safety flags require booleans and timing values must be finite. This rejects strings such as `"false"` before they can authorize a retry. Huge exponential delays are capped even if exponentiation overflows.
 
-### Python Environment
-```powershell
-python -m venv .venv
-.venv\Scripts\python -m pip install "pytest>=8.0"
-```
 
-### Run Offline Tests & Benchmarks
-```powershell
-# Complete Python test suite (469 tests)
-.venv\Scripts\python -m pytest -q
-
-# Specific dashboard backend tests
-.venv\Scripts\python -m pytest tests/test_dashboard_api.py -v
-
-# 11-workload 3-baseline benchmark
-.venv\Scripts\python benchmarks/run_benchmark.py
-```
-
-### Dashboard Backend & Frontend
-```powershell
-# Install pinned frontend dependencies from package-lock.json
-npm --prefix dashboard/frontend install
-
-# Build & typecheck frontend (runs tsc -b && vite build)
-npm --prefix dashboard/frontend run build
-
-# Terminal 1: Launch dashboard HTTP API (127.0.0.1:8000)
-.venv\Scripts\python -m dashboard.backend.server
-
-# Terminal 2: Launch React + Vite UI (127.0.0.1:5173)
-npm --prefix dashboard/frontend run dev
-```
-
-### Optional Live Gemini Smoke Tests (Manual Only)
-```powershell
-$env:GEMINI_API_KEY = "<session-api-key>"
-.venv\Scripts\python scripts/gemini_smoke_test.py text --model gemini-3.6-flash
-.venv\Scripts\python scripts/gemini_smoke_test.py tool --model gemini-3.6-flash
-```
-*(Model selection precedence: `--model` CLI > `GEMINI_MODEL` env var > `gemini-3.8-flash` default.)*
-
----
+- The optional adaptive veto runs after policy evaluation and before recording the attempt. The policy log can show an initially authorized retry followed by an adaptive warning. The final attempt decision governs execution. No prior runs enter the decision.
+- The dashboard discards its trace before each request and resets it on scenario or policy changes. Only a successful response enables export.
+- The CLI benchmark uses a simulated clock for delays. The dashboard lab uses actual elapsed time. Treat timings from the two as separate measurements.
+- Source edits require rebuilding the frontend before the packaged server reflects them. The development server hot reloads source edits.
+- The standard timeout, fallback depth, typed permission checks and observational memory boundaries are unchanged. Refer to the README for remaining limitations.
 
 ## 6. Key Engineering Decisions, Invariants & Known Technical Debt
 
@@ -140,20 +93,9 @@ $env:GEMINI_API_KEY = "<session-api-key>"
 6. **Dashboard Encapsulation & Isolation**: `dashboard/backend/scenarios.py` instantiates dedicated non-propagating loggers per run and cleans up `StreamHandler` in `finally:` so repeated runs cannot leak handlers across executions.
 7. **Security & Credential Hygiene**: API keys must only pass via `x-goog-api-key` header (never query params); `shar.security.sanitize_credentials` scrubs tokens/secrets across logs, `LLMError` messages, and serialized metadata. Never log or commit `.env` files or raw credentials.
 
-### Known Technical Debt / Limitations
-- **Single Dashboard Scenario**: `dashboard/backend/scenarios.py` has only `transient_retry_success`.
-- **Single-Tool Limitation in `LLMPlanner`**: Parallel tool calls in one LLM turn raise a controlled planning rejection.
-- **No Browser E2E Suite Yet**: `dashboard/frontend` is verified by `tsc -b`, `vite build`, and API/proxy integration probes rather than Vitest/Playwright DOM specs.
-- **Windows Sandbox Note**: Running multiple heavy subprocesses concurrently under tight sandbox handle limits previously surfaced an isolated `0xc0000008` subprocess failure in `platform.platform()`, whereas standalone `.venv\Scripts\python -m pytest -q` passes consistently (`469 passed`).
 
----
+## Web workspace v6
 
-## 7. Recommended Next Priorities for Codex
+The independent `web/` directory contains the React workspace, its TypeScript runtime, and the Gemini route. Run `npm ci`, `npm test`, `npm run typecheck` and `npm run build` from that directory with Node 24. The standalone Next.js host serves the same application code as the public worker. Platform configuration and deployment credentials stay outside this repository.
 
-1. Add deterministic demonstration scenarios in `dashboard/backend/scenarios.py` for:
-   - Permanent failure immediate stop
-   - Non-idempotent retry rejection
-   - Fallback delegation recovery
-   - Output verification failure
-2. Add Vitest + React Testing Library tests in `dashboard/frontend/` covering loading, error, empty, attempt-selection, and log-filtering states (using mocked `fetch`).
-3. Keep all changes covered by offline regression tests in `tests/` and re-run both `.venv\Scripts\python -m pytest -q` and `npm --prefix dashboard/frontend run build` before committing.
+Local commands in the browser use the same dispatcher as the API. The web tests compare 64 status, verification and attempt-count triples with a Python fixture. When changing recovery policy, compare fresh Python results before updating that fixture. The web and Python implementations are independent. A Git push does not republish the live workspace.
