@@ -26,6 +26,7 @@ from shar.models import (
     RecoveryStatus,
     Task,
     VerificationStatus,
+    validate_recovery_config,
 )
 from shar.orchestrator import RecoveryOrchestrator
 from shar.security import sanitize_credentials
@@ -182,26 +183,9 @@ class ToolSpec:
         else:
             raise TypeError("ToolSpec required_permissions must be a set or sequence of strings")
 
-        # Numeric safety invariants matching Task.__post_init__
-        if self.max_retries < 0:
-            raise ValueError(f"max_retries must be non-negative, got {self.max_retries}")
-        if self.timeout_seconds is not None and self.timeout_seconds < 0:
-            raise ValueError(f"timeout_seconds must be non-negative, got {self.timeout_seconds}")
-        if self.recovery_budget_seconds is not None and self.recovery_budget_seconds < 0:
-            raise ValueError(
-                f"recovery_budget_seconds must be non-negative, got {self.recovery_budget_seconds}"
-            )
-        if self.backoff_base_delay < 0:
-            raise ValueError(f"backoff_base_delay must be non-negative, got {self.backoff_base_delay}")
-        if self.backoff_max_delay < 0:
-            raise ValueError(f"backoff_max_delay must be non-negative, got {self.backoff_max_delay}")
-        if self.backoff_max_delay < self.backoff_base_delay:
-            raise ValueError(
-                f"backoff_max_delay ({self.backoff_max_delay}) cannot be less than "
-                f"backoff_base_delay ({self.backoff_base_delay})"
-            )
-        if self.backoff_factor < 1.0:
-            raise ValueError(f"backoff_factor must be >= 1.0, got {self.backoff_factor}")
+        validate_recovery_config(self)
+        if type(self.is_read_only) is not bool:
+            raise ValueError("is_read_only must be a boolean")
 
         # Semantic invariants
         if self.is_read_only and not self.is_idempotent:

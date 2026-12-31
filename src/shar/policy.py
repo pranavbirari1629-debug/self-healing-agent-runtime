@@ -235,8 +235,25 @@ class RecoveryPolicy:
         Returns:
             Calculated delay in seconds.
         """
-        nominal_delay = task.backoff_base_delay * (task.backoff_factor ** retry_index)
-        capped_delay = min(nominal_delay, task.backoff_max_delay)
+        if task.backoff_base_delay == 0:
+            return 0.0
+        try:
+            nominal_delay = task.backoff_base_delay * (
+                float(task.backoff_factor) ** retry_index
+            )
+            capped_delay = min(nominal_delay, task.backoff_max_delay)
+        except OverflowError:
+            # The power alone can overflow even when multiplied by a very small base.
+            from math import exp, log
+
+            exponent = log(task.backoff_base_delay) + retry_index * log(
+                task.backoff_factor
+            )
+            capped_delay = (
+                task.backoff_max_delay
+                if exponent >= log(task.backoff_max_delay)
+                else exp(exponent)
+            )
 
         if task.jitter and capped_delay > 0.0:
             # Bounded equal jitter: minimum 50% of capped delay to prevent zero-sleep stampedes

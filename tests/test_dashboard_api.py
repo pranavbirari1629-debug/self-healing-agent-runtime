@@ -7,10 +7,15 @@ import logging
 import threading
 import urllib.error
 import urllib.request
+
 import pytest
 
 import shar
-from dashboard.backend.scenarios import UnknownScenarioError, list_scenarios, run_scenario
+from dashboard.backend.scenarios import (
+    UnknownScenarioError,
+    list_scenarios,
+    run_scenario,
+)
 from dashboard.backend.serializer import serialize_scenario_run
 from dashboard.backend.server import create_server
 
@@ -167,7 +172,7 @@ def test_api_health_and_scenarios_endpoints(api_server):
     status, scenarios_resp = _request_json(f"{base_url}/api/scenarios")
     assert status == 200
     scenarios = scenarios_resp["scenarios"]
-    assert len(scenarios) == 1
+    assert len(scenarios) == 17
     assert scenarios[0]["scenario_id"] == "transient_retry_success"
     assert scenarios[0]["is_demonstration"] is True
     assert scenarios == list_scenarios()
@@ -246,3 +251,257 @@ def test_api_run_rejects_invalid_requests(api_server):
     status, body = _request_json(f"{base_url}/api/unknown", method="GET")
     assert status == 404
     assert body["error"] == "not_found"
+
+
+@pytest.mark.parametrize(
+    "scenario,status,attempts,verified",
+    [
+        ("non_idempotent_failure", "failed_non_idempotent", 1, False),
+        ("fallback_recovery", "recovered_via_fallback", 2, True),
+        ("verification_failed", "succeeded_first_attempt", 1, False),
+        ("permanent_failure", "failed_permanent", 1, False),
+        ("budget_exhaustion", "failed_budget_exceeded", 1, False),
+        ("late_recovery", "recovered_via_retry", 3, True),
+        ("retry_exhaustion", "failed_retries_exhausted", 4, False),
+    ],
+)
+def test_scenario_outcomes(scenario, status, attempts, verified):
+    payload = serialize_scenario_run(run_scenario(scenario))
+    r = payload["recovery_result"]
+    assert payload["scenario"]["is_demonstration"]
+    assert (r["status"], r["total_attempts"], r["is_verified"]) == (
+        status,
+        attempts,
+        verified,
+    )
+    assert all(row["correlation_id"] == r["correlation_id"] for row in payload["logs"])
+
+
+def test_adaptive_only_vetoes_matching_retries(api_server):
+    _, base = api_server
+    for spec in list_scenarios():
+        scenario = spec["scenario_id"]
+        code, payload = _request_json(
+            base + "/api/run", "POST", {"scenario_id": scenario, "adaptive": True}
+        )
+        assert code == 200 and payload["adaptive"] is True
+        r = payload["recovery_result"]
+        default = run_scenario(scenario).recovery_result
+        if scenario in {"late_recovery", "retry_exhaustion", "invalid_output"}:
+            assert r["total_attempts"] == 2
+            assert r["status"] == "escalated"
+            assert r["attempts"][-1]["decision"]["action"] == "escalate"
+        else:
+            assert r["status"] == default.status.value
+            assert r["total_attempts"] == default.total_attempts
+    assert (
+        _request_json(
+            base + "/api/run", "POST", {"scenario_id": scenario, "adaptive": "false"}
+        )[0]
+        == 400
+    )
+
+
+def test_offline_agent_endpoint_and_request_boundaries(api_server):
+    _, base = api_server
+    url = base + "/api/agent"
+    code, agent = _request_json(url, "POST", {"planner": "scripted"})
+    assert code == 200 and agent["verified"] and agent["output"] == "24"
+    assert agent["tool_calls"] == 1
+    assert agent["steps"][0]["recovery"]["status"] == "recovered_via_retry"
+    assert _request_json(url, "POST", {"planner": "gemini"})[0] == 403
+    assert (
+        _request_json(url, "POST", {"planner": "scripted", "prompt": "custom"})[0]
+        == 400
+    )
+    req = urllib.request.Request(
+        url,
+        data=b'{"planner":"scripted"}',
+        headers={"Content-Type": "application/json", "Origin": "https://example.org"},
+    )
+    with pytest.raises(urllib.error.HTTPError) as err:
+        urllib.request.urlopen(req, timeout=3)
+    assert err.value.code == 403
+
+
+def test_live_config_required(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="GEMINI_API_KEY"):
+        create_server(port=0, enable_gemini=True)
+
+
+def test_benchmark_dashboard_endpoint(api_server):
+    _, base = api_server
+    code, report = _request_json(base + "/api/benchmark", "POST", {})
+    assert code == 200
+    assert report["benchmark_metadata"]["scenario_count"] == 16
+    a, b, c, d = report["baselines"].values()
+    assert b["workflow_details"] == c["workflow_details"]
+    assert (
+        a["metrics"]["verified_success_count"] < b["metrics"]["verified_success_count"]
+    )
+    assert (
+        d["metrics"]["total_execution_attempts"]
+        < b["metrics"]["total_execution_attempts"]
+    )
+    assert (
+        d["metrics"]["verified_success_count"] < b["metrics"]["verified_success_count"]
+    )
+
+
+@pytest.mark.parametrize(
+    "use_tool,answer,verified",
+    [
+        (True, "24", True),
+        (True, "124", False),
+        (False, "24", False),
+    ],
+)
+def test_agent_gemini_transport_is_offline_and_requires_evidence(
+    use_tool, answer, verified
+):
+    from dashboard.backend.agent_demo import run_agent
+    from shar.llm.gemini import GeminiProvider
+
+    requests = []
+
+    def transport(request, timeout):
+        requests.append(json.loads(request.data))
+        assert timeout == 20
+        part = {"text": answer}
+        if use_tool and len(requests) == 1:
+            part = {
+                "functionCall": {"name": "read_inventory", "args": {"batch_id": 7}},
+                "thoughtSignature": "private-signature",
+            }
+        body = {
+            "candidates": [
+                {"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}
+            ]
+        }
+        return 200, {}, json.dumps(body).encode()
+
+    agent = run_agent(
+        GeminiProvider(
+            api_key="offline-test-key", model="test-model", transport=transport
+        )
+    )
+    assert agent["verified"] is verified
+    assert agent["tool_calls"] == int(use_tool)
+    assert len(requests) == 1 + int(use_tool)
+    assert "private-signature" not in json.dumps(agent)
+    assert "offline-test-key" not in json.dumps(agent)
+    if use_tool:
+        assert "private-signature" in json.dumps(requests[-1])
+        assert agent["steps"][0]["recovery"]["is_verified"]
+
+
+def test_live_endpoint_needs_confirmation_and_uses_server_model(
+    api_server, monkeypatch
+):
+    server, base = api_server
+    server.live_enabled = True
+    monkeypatch.setenv("GEMINI_MODEL", "test-model")
+    marker = object()
+    from dashboard.backend import server as module
+
+    def provider(*, model):
+        assert model == "test-model"
+        return marker
+
+    def run(active):
+        assert active is marker
+        return {"status": "test-only"}
+
+    monkeypatch.setattr(module, "GeminiProvider", provider)
+    monkeypatch.setattr(module, "run_agent", run)
+    url = base + "/api/agent"
+    assert _request_json(url, "POST", {"planner": "gemini"})[0] == 403
+    req = urllib.request.Request(
+        url,
+        data=b'{"planner":"gemini"}',
+        headers={
+            "Content-Type": "application/json",
+            "X-SHAR-Live": "confirm",
+            "Origin": base,
+        },
+    )
+    with urllib.request.urlopen(req, timeout=3) as response:
+        assert json.load(response) == {"status": "test-only"}
+
+
+def test_adaptive_guard_does_not_stop_different_errors_or_leak_state():
+    from shar import RecoveryOrchestrator, Task
+
+    def changing_failures():
+        item = next(outcomes)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    task = Task(
+        name="read",
+        callable=changing_failures,
+        max_retries=2,
+        is_idempotent=True,
+        verifier=lambda out: out == 24,
+    )
+    with RecoveryOrchestrator(adaptive=True, sleep_fn=lambda _: None) as runner:
+        outcomes = iter([ConnectionError(), ConnectionError()])
+        assert runner.execute(task).status.value == "escalated"
+        outcomes = iter([ConnectionError(), BrokenPipeError(), 24])
+        result = runner.execute(task)
+        assert result.total_attempts == 3 and result.is_verified
+
+
+@pytest.mark.parametrize(
+    "name,expected,attempts,verdict",
+    [
+        ("ordinary_success", "succeeded_first_attempt", 1, "verified"),
+        ("verified_success", "succeeded_first_attempt", 1, "verified"),
+        ("unverified_success", "succeeded_first_attempt", 1, "unverified"),
+        ("verification_inconclusive", "succeeded_first_attempt", 1, "inconclusive"),
+        ("backup_failure", "escalated", 2, "failed"),
+        ("bad_backup", "recovered_via_fallback", 2, "failed"),
+        ("unknown_error", "failed_unknown", 1, "failed"),
+        ("invalid_output", "failed_retries_exhausted", 4, "failed"),
+        ("unsafe_timeout", "failed_timeout_unsafe", 1, "failed"),
+    ],
+)
+def test_additional_lab_cases(name, expected, attempts, verdict):
+    out = run_scenario(name)
+    r = out.recovery_result
+    assert out.scenario.is_demonstration
+    assert (r.status.value, r.total_attempts, r.verification.status.value) == (
+        expected,
+        attempts,
+        verdict,
+    )
+
+
+def test_compare_runs_have_independent_tasks_and_logs(api_server):
+    _, base = api_server
+    url = base + "/api/compare"
+    for name, attempts in [
+        ("late_recovery", [1, 3, 2]),
+        ("fallback_recovery", [1, 2, 2]),
+        ("non_idempotent_failure", [1, 1, 1]),
+        ("unsafe_timeout", [1, 1, 1]),
+    ]:
+        code, data = _request_json(url, "POST", {"scenario_id": name})
+        assert code == 200
+        runs = data["runs"]
+        assert [r["policy"] for r in runs] == ["Single attempt", "Standard", "Adaptive"]
+        assert [r["recovery_result"]["total_attempts"] for r in runs] == attempts
+        ids = set()
+        for r in runs:
+            cid = r["recovery_result"]["correlation_id"]
+            assert all(log["correlation_id"] == cid for log in r["logs"])
+            ids.add(cid)
+        assert len(ids) == 3
+    for payload, code in [
+        ({}, 400),
+        ({"scenario_id": "missing"}, 404),
+        ({"scenario_id": "late_recovery", "adaptive": True}, 400),
+    ]:
+        assert _request_json(url, "POST", payload)[0] == code

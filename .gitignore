@@ -33,3 +33,11 @@ Thumbs.db
 
 # Generated benchmark output
 benchmarks/results/
+dashboard/frontend/test-results/
+dashboard/frontend/playwright-report/
+.ruff_cache/
+
+# Web workspace
+web/.next/
+web/next-env.d.ts
+web/out/
